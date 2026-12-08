@@ -1374,3 +1374,166 @@ body {
   margin-top: 3px;
 }
 
+.header-logo {
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+}
+
+@media (max-width: 479px) {
+  .hide-xs {
+    display: none !important;
+  }
+}
+
+/* ACES Start Session Hero & 4-Step Workflow */
+.session-hero {
+  background: linear-gradient(135deg, #0A1020 0%, #0A3594 100%);
+  color: #FFFFFF;
+  border-radius: var(--radius-lg);
+  padding: 20px;
+  margin-bottom: 14px;
+  box-shadow: var(--shadow-md);
+  border: 1px solid rgba(47, 123, 255, 0.28);
+}
+
+.session-hero-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 16px;
+}
+
+.session-hero-brand {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  min-width: 0;
+  flex: 1 1 260px;
+}
+
+.session-hero-title {
+  margin: 0;
+  font-size: 1.22rem;
+  font-weight: 800;
+  letter-spacing: -0.02em;
+  color: #FFFFFF;
+}
+
+.session-hero-sub {
+  margin: 4px 0 0;
+  font-size: 0.84rem;
+  color: #CBD5E1;
+  line-height: 1.45;
+}
+
+.session-hero-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+}
+
+.btn-hero-start {
+  background: #FFFFFF;
+  color: #0A3594;
+  font-weight: 800;
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.22);
+}
+
+.btn-hero-start:hover:not(:disabled) {
+  background: #EEF4FF;
+}
+
+.btn-hero-ghost {
+  background: rgba(255, 255, 255, 0.12);
+  border-color: rgba(255, 255, 255, 0.28);
+  color: #FFFFFF;
+}
+
+.btn-hero-ghost:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.22);
+}
+
+.workflow-steps {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 8px;
+  margin-top: 16px;
+  padding-top: 14px;
+  border-top: 1px solid rgba(255, 255, 255, 0.16);
+}
+
+@media (min-width: 680px) {
+  .workflow-steps {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+  }
+}
+
+.workflow-step {
+  background: rgba(255, 255, 255, 0.08);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  border-radius: 10px;
+  padding: 10px 11px;
+  min-width: 0;
+}
+
+.workflow-step-num {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  border-radius: 999px;
+  background: var(--accent-bright);
+  color: #FFFFFF;
+  font-size: 0.72rem;
+  font-weight: 800;
+  margin-right: 6px;
+}
+
+.workflow-step-title {
+  font-size: 0.82rem;
+  font-weight: 700;
+  color: #FFFFFF;
+}
+
+.workflow-step-desc {
+  margin-top: 4px;
+  font-size: 0.74rem;
+  color: #CBD5E1;
+  line-height: 1.35;
+}
+
+/* Active Session Banner */
+.active-session-bar {
+  background: #FFFFFF;
+  border: 2px solid var(--brand);
+  border-radius: var(--radius-lg);
+  padding: 14px 16px;
+  margin-bottom: 14px;
+  box-shadow: var(--shadow-md);
+}
+
+.session-live-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  background: var(--pass-soft);
+  color: var(--pass);
+  font-size: 0.75rem;
+  font-weight: 800;
+}
+
+.session-live-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--pass);
+  box-shadow: 0 0 0 3px rgba(14, 138, 68, 0.22);
+}
+
+

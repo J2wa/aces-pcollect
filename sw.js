@@ -1,13 +1,17 @@
-const CACHE_NAME = 'blur-organizer-v2';
+const CACHE_NAME = 'blur-organizer-v3';
 const CORE_ASSETS = [
   './',
   './index.html',
   './manifest.webmanifest',
   './css/styles.css',
+  './assets/favicon.svg',
+  './assets/logo.svg',
+  './assets/logo-white.svg',
   './assets/icon.svg',
   './assets/icon-192.png',
   './assets/icon-512.png',
   './assets/apple-touch-icon.png',
+  './js/aces-logo.js',
   './js/app.js',
   './js/constants.js',
   './js/coordinator.js',

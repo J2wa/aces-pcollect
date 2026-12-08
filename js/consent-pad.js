@@ -153,11 +153,11 @@ export async function renderConsentRecordPng({
   ctx.fillStyle = '#FFFFFF';
   ctx.fillRect(0, 0, width, height);
 
-  ctx.fillStyle = '#0F172A';
+  ctx.fillStyle = '#0A3594';
   ctx.fillRect(0, 0, width, 155);
   ctx.fillStyle = '#FFFFFF';
   ctx.font = 'bold 34px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif';
-  ctx.fillText('IMAGE COLLECTION CONSENT RECORD', 60, 72);
+  ctx.fillText('ACES INTELLIGENCE — CONSENT RECORD', 60, 72);
   ctx.fillStyle = '#93C5FD';
   ctx.font = '600 20px ui-monospace, SFMono-Regular, Menlo, monospace';
   const scopeSetsLabel = setIds.length > 1 ? setIds.join(', ') : setId;

@@ -3,35 +3,37 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
-  <title>ACES Blur Dataset Companion — Collection &amp; QA Organizer</title>
-  <meta name="description" content="Zero-dependency, offline-capable iOS-first companion organizer and coordinator console for ACES Smartphone Blur Image Data Collection.">
-  <meta name="theme-color" content="#0071E3">
+  <title>ACES Blur Collector — ACES Intelligence</title>
+  <meta name="description" content="ACES Intelligence zero-dependency, offline-capable iOS-first companion organizer and QA console for Smartphone Blur Image Data Collection.">
+  <meta name="theme-color" content="#0A3594">
 
   <!-- iOS Home Screen Web App Meta Tags -->
   <meta name="apple-mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-status-bar-style" content="default">
   <meta name="apple-mobile-web-app-title" content="ACES Blur">
   <link rel="apple-touch-icon" href="./assets/apple-touch-icon.png">
-  <link rel="icon" type="image/svg+xml" href="./assets/icon.svg">
+  <link rel="icon" type="image/svg+xml" href="./assets/favicon.svg">
   <link rel="manifest" href="./manifest.webmanifest">
 
   <link rel="stylesheet" href="./css/styles.css">
+  <script src="./js/aces-logo.js" defer></script>
 </head>
 <body>
   <header class="app-header">
     <div class="app-header-inner">
       <div class="brand">
-        <img class="brand-icon" src="./assets/icon.svg" alt="ACES Blur Organizer">
+        <aces-logo class="header-logo" size="46" animate="none" wordmark="hide" label="ACES Intelligence"></aces-logo>
         <div>
-          <h1 class="brand-title">ACES Blur Organizer</h1>
-          <p class="brand-sub">Zero-Touch EXIF • 28k Monthly Collection</p>
+          <h1 class="brand-title">ACES Blur Collector</h1>
+          <p class="brand-sub">ACES Intelligence • 28k Collection</p>
         </div>
       </div>
       <div class="header-actions">
         <button id="btn-offline-status" class="status-pill-btn badge-warn" type="button" title="Inspect offline & origin capabilities">
           Checking...
         </button>
-        <button id="btn-open-guide" class="btn btn-secondary btn-sm" type="button">Photo Guide</button>
+        <button id="btn-header-session" class="btn btn-primary btn-sm" type="button">Start Session</button>
+        <button id="btn-open-guide" class="btn btn-secondary btn-sm hide-xs" type="button">Photo Guide</button>
         <button id="btn-open-settings" class="btn btn-secondary btn-sm" type="button">Settings</button>
       </div>
     </div>

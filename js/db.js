@@ -203,7 +203,9 @@ export async function getMeta() {
     governance: { ...GOVERNANCE_DEFAULTS },
     supabaseConfig: { url: '', anonKey: '', workspaceId: 'default' },
     activeReviewerId: 'Reviewer-1',
-    activeCollectorId: 'Collector-1'
+    activeCollectorId: 'Collector-1',
+    activeSession: null,
+    sessionHistory: []
   };
   for (const row of rows) {
     map[row.key] = row.value;

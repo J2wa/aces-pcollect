@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-label="Aces Intelligence Favicon">
+  <defs>
+    <linearGradient id="acesBg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0A3594"/>
+      <stop offset="100%" stop-color="#2F7BFF"/>
+    </linearGradient>
+  </defs>
+  <rect width="512" height="512" rx="112" fill="url(#acesBg)"/>
+  <g transform="translate(56 80) scale(0.625)">
+    <g transform="translate(-320 -305)">
+      <path d="M342 783L797 327V706H863V452H940V783H720V517L528 706H672V783Z" fill="#FFFFFF"/>
+      <rect x="863" y="327" width="77" height="78" fill="#FFFFFF"/>
+    </g>
+  </g>
+</svg>

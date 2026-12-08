@@ -115,6 +115,38 @@ const preflightBanner = document.getElementById('preflight-banner');
 const modalBackdrop = document.getElementById('modal-backdrop');
 const modalPanel = document.getElementById('modal-panel');
 const offlineBtn = document.getElementById('btn-offline-status');
+const headerSessionBtn = document.getElementById('btn-header-session');
+
+function formatSessionElapsed(startedAtIso) {
+  if (!startedAtIso) return '00:00';
+  const startMs = new Date(startedAtIso).getTime();
+  if (Number.isNaN(startMs)) return '00:00';
+  const totalSec = Math.max(0, Math.floor((Date.now() - startMs) / 1000));
+  const hrs = Math.floor(totalSec / 3600);
+  const mins = Math.floor((totalSec % 3600) / 60);
+  const secs = totalSec % 60;
+  if (hrs > 0) {
+    return `${hrs}:${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+  }
+  return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+}
+
+function updateSessionHeaderAndTimers() {
+  const active = state.meta?.activeSession || null;
+  const elapsed = active ? formatSessionElapsed(active.startedAt) : '';
+  if (headerSessionBtn) {
+    if (active) {
+      headerSessionBtn.textContent = `Session · ${elapsed}`;
+      headerSessionBtn.className = 'btn btn-pass btn-sm mono';
+    } else {
+      headerSessionBtn.textContent = 'Start Session';
+      headerSessionBtn.className = 'btn btn-primary btn-sm';
+    }
+  }
+  document.querySelectorAll('.session-timer-text').forEach((el) => {
+    el.textContent = elapsed || '00:00';
+  });
+}
 
 function getImagesBySetMap() {
   const map = new Map();
@@ -184,6 +216,7 @@ async function refreshData() {
     }
     state.exportSelectInitialized = true;
   }
+  updateSessionHeaderAndTimers();
 }
 
 function updatePreflightBanner() {
@@ -242,6 +275,78 @@ function render() {
 /* ============================================================================
  * VIEW 1: SETS LIST
  * ========================================================================== */
+function renderSessionHeroOrActiveBarHtml() {
+  const active = state.meta?.activeSession || null;
+  if (!active) {
+    return `
+      <section class="session-hero" aria-label="Start Collection Session & Workflow">
+        <div class="session-hero-top">
+          <div class="session-hero-brand">
+            <aces-logo theme="dark" size="96" wordmark="show" label="ACES Intelligence"></aces-logo>
+            <div>
+              <h2 class="session-hero-title">Ready for Field Collection</h2>
+              <p class="session-hero-sub">
+                Start a session to lock your phone ID, monthly bucket &amp; lighting, review the shooting guide, and organize raw camera <span class="mono">.JPG</span>s.
+              </p>
+            </div>
+          </div>
+          <div class="session-hero-actions">
+            <button id="btn-hero-start-session" class="btn btn-hero-start" type="button">▶ Start Collection Session</button>
+            <button id="btn-hero-guide" class="btn btn-hero-ghost" type="button">Photo Guide</button>
+          </div>
+        </div>
+
+        <div class="workflow-steps">
+          <div class="workflow-step">
+            <div class="workflow-step-title"><span class="workflow-step-num">1</span>Start Session</div>
+            <div class="workflow-step-desc">Pick phone, monthly bucket &amp; lighting; review pre-capture guide.</div>
+          </div>
+          <div class="workflow-step">
+            <div class="workflow-step-title"><span class="workflow-step-num">2</span>Native Camera</div>
+            <div class="workflow-step-desc">Shoot 5–8 genuine photos (Most Compatible .JPG, ≥1 Sharp ref).</div>
+          </div>
+          <div class="workflow-step">
+            <div class="workflow-step-title"><span class="workflow-step-num">3</span>Import &amp; Tag</div>
+            <div class="workflow-step-desc">Import via Files or Options→Current, verify EXIF &amp; link consent.</div>
+          </div>
+          <div class="workflow-step">
+            <div class="workflow-step-title"><span class="workflow-step-num">4</span>QA &amp; Sync</div>
+            <div class="workflow-step-desc">Inspect in Split Loupe, push to Supabase &amp; export delivery ZIP.</div>
+          </div>
+        </div>
+      </section>
+    `;
+  }
+
+  const sessionSetIds = new Set(active.setIds || []);
+  const sessionImages = state.images.filter((i) => sessionSetIds.has(i.setId) && !isImageSuperseded(i));
+  const sessionBucketLabel = BUCKET_MAP[active.collectionBucket]?.label || active.collectionBucket;
+
+  return `
+    <section class="active-session-bar" aria-label="Active Collection Session">
+      <div class="row-between">
+        <div class="row-gap">
+          <span class="session-live-pill"><span class="session-live-dot" aria-hidden="true"></span>Session Active</span>
+          <span class="mono" style="font-weight:800; font-size:0.95rem;">Elapsed: <span class="session-timer-text">${esc(formatSessionElapsed(active.startedAt))}</span></span>
+        </div>
+        <div class="row-gap">
+          <button id="btn-active-new-set" class="btn btn-primary btn-sm" type="button">+ New Set in Session</button>
+          <button id="btn-active-guide" class="btn btn-secondary btn-sm" type="button">Photo Guide</button>
+          <button id="btn-active-end-session" class="btn btn-danger btn-sm" type="button">End Session</button>
+        </div>
+      </div>
+      <div class="exif-strip" style="margin-top: 10px;">
+        <span><strong>Collector:</strong> ${esc(active.collectorId)}</span>
+        <span><strong>Device:</strong> ${esc(active.deviceId)}</span>
+        <span><strong>Bucket:</strong> ${esc(sessionBucketLabel)}</span>
+        <span><strong>Lighting:</strong> ${esc(active.lightingCategory)}</span>
+        <span><strong>Session Sets:</strong> ${sessionSetIds.size}</span>
+        <span><strong>Session Photos:</strong> ${sessionImages.length}</span>
+      </div>
+    </section>
+  `;
+}
+
 function renderSetsList() {
   const imgMap = getImagesBySetMap();
   const conMap = getConsentsBySetMap();
@@ -274,6 +379,8 @@ function renderSetsList() {
   const camp = state.meta?.campaign || {};
 
   viewRoot.innerHTML = `
+    ${renderSessionHeroOrActiveBarHtml()}
+
     <div class="card">
       <div class="section-header">
         <div>
@@ -314,10 +421,10 @@ function renderSetsList() {
         </p>
         <p style="margin: 0 0 16px; font-size: 0.85rem;">
           ${state.sets.length === 0
-            ? 'Open the Photo Guide, shoot genuine photos in your phone\'s native Camera app, and create your first Set.'
+            ? 'Tap Start Collection Session above to begin guided collection, or create a standalone Set.'
             : 'Clear the search or switch filter pills above.'}
         </p>
-        ${state.sets.length === 0 ? '<button id="btn-empty-create-set" class="btn btn-primary" type="button">Create First Set (Set0001)</button>' : ''}
+        ${state.sets.length === 0 ? '<button id="btn-empty-start-session" class="btn btn-primary" type="button">Start Collection Session</button>' : ''}
       </div>
     ` : `
       <div class="sets-grid" style="margin-top: 14px;">
@@ -369,8 +476,29 @@ function renderSetsList() {
     `}
   `;
 
+  document.getElementById('btn-hero-start-session')?.addEventListener('click', openStartSessionModal);
+  document.getElementById('btn-empty-start-session')?.addEventListener('click', openStartSessionModal);
+  document.getElementById('btn-hero-guide')?.addEventListener('click', () => openShootingGuideModal());
+  document.getElementById('btn-active-guide')?.addEventListener('click', () => {
+    const act = state.meta?.activeSession;
+    openShootingGuideModal({
+      bucketCode: act?.collectionBucket || 'FoodDaily',
+      lightingCode: act?.lightingCategory || 'Daylight'
+    });
+  });
+  document.getElementById('btn-active-new-set')?.addEventListener('click', () => {
+    const act = state.meta?.activeSession;
+    if (act) {
+      state.newSetDraft.collectionBucket = act.collectionBucket;
+      state.newSetDraft.subjectCategory = act.subjectCategory;
+      state.newSetDraft.lightingCategory = act.lightingCategory;
+      state.newSetDraft.deviceId = act.deviceId;
+    }
+    setActiveTab('new-set');
+  });
+  document.getElementById('btn-active-end-session')?.addEventListener('click', openEndSessionModal);
+
   document.getElementById('btn-quick-new-set')?.addEventListener('click', () => setActiveTab('new-set'));
-  document.getElementById('btn-empty-create-set')?.addEventListener('click', () => setActiveTab('new-set'));
   document.getElementById('btn-jump-conflicts')?.addEventListener('click', () => {
     state.exportSubTab = 'coordinator';
     setActiveTab('devices-export');
@@ -1846,6 +1974,13 @@ function renderNewSetView() {
   document.getElementById('btn-create-set')?.addEventListener('click', async () => {
     const created = await db.createSet(state.newSetDraft);
     state.newSetDraft.notes = '';
+    if (state.meta?.activeSession) {
+      const nextSession = {
+        ...state.meta.activeSession,
+        setIds: Array.from(new Set([...(state.meta.activeSession.setIds || []), created.setId]))
+      };
+      await db.setMetaKey('activeSession', nextSession);
+    }
     await refreshData();
     if (!created.isDraft) state.selectedExportSetIds.add(created.setId);
     state.activeSetId = created.setId;
@@ -3623,6 +3758,261 @@ async function openSettingsModal() {
 }
 
 /* ============================================================================
+ * START / END COLLECTION SESSION MODALS
+ * ========================================================================== */
+function openStartSessionModal() {
+  if (state.meta?.activeSession) {
+    openEndSessionModal();
+    return;
+  }
+
+  let draftBucket = state.newSetDraft.collectionBucket || 'FoodDaily';
+  let draftSubject = state.newSetDraft.subjectCategory || BUCKET_MAP[draftBucket]?.defaultClientSubject || 'DailyObject';
+  let draftLighting = state.newSetDraft.lightingCategory || 'Daylight';
+  let draftDevice = state.newSetDraft.deviceId || state.devices[0]?.deviceId || 'D01';
+  let draftCollector = state.meta?.activeCollectorId || 'Collector-1';
+
+  const metrics = computeQuotaMetrics({
+    sets: state.sets,
+    images: state.images,
+    devices: state.devices,
+    allocations: state.allocations,
+    deliveryRevisions: state.deliveryRevisions,
+    campaign: state.meta?.campaign || {},
+    approvalBasis: state.meta?.approvalBasis || 'all_eligible'
+  });
+
+  const renderSessionForm = () => {
+    const bucketObj = BUCKET_MAP[draftBucket] || COLLECTION_BUCKETS[0];
+    const subjectChoices = bucketObj.code === 'Architecture'
+      ? ARCHITECTURE_SUBJECT_PROMPTS.map((a) => ({ code: a.code, label: `${a.code} — ${a.title}` }))
+      : SUBJECT_CATEGORIES.filter((s) => bucketObj.allowedSubjects.includes(s.code)).map((s) => ({ code: s.code, label: `${s.code} — ${s.desc}` }));
+
+    openModal(`
+      <div class="section-header">
+        <div class="row-gap">
+          <aces-logo size="46" animate="none" wordmark="hide" label="ACES Intelligence"></aces-logo>
+          <div>
+            <h2 class="section-title">Start Collection Session</h2>
+            <p class="section-subtitle">Configure your collector phone, bucket &amp; pre-flight checks before shooting</p>
+          </div>
+        </div>
+        <button id="btn-close-modal" class="btn btn-ghost btn-sm" type="button">Close</button>
+      </div>
+
+      <form id="form-start-session" class="stack-md">
+        <div class="controls-grid" style="margin-top:0;">
+          <div>
+            <label class="field-label" for="ss-collector">Collector ID</label>
+            <input id="ss-collector" class="input input-sm mono" type="text" required value="${esc(draftCollector)}">
+          </div>
+          <div>
+            <label class="field-label" for="ss-device">Registered Smartphone</label>
+            <select id="ss-device" class="select select-sm">
+              ${state.devices.map((d) => `<option value="${esc(d.deviceId)}" ${d.deviceId === draftDevice ? 'selected' : ''}>${esc(d.deviceId)} — ${esc(d.manufacturer)} ${esc(d.model)}</option>`).join('')}
+            </select>
+          </div>
+        </div>
+
+        <div class="controls-grid" style="margin-top:0;">
+          <div>
+            <label class="field-label" for="ss-bucket">Monthly Collection Bucket</label>
+            <select id="ss-bucket" class="select select-sm">
+              ${metrics.bucketRows.map((b) => `<option value="${b.code}" ${b.code === draftBucket ? 'selected' : ''}>${esc(b.label)} (${b.remaining.toLocaleString()} left)</option>`).join('')}
+            </select>
+          </div>
+          <div>
+            <label class="field-label" for="ss-subject">Client Folder Subject</label>
+            <select id="ss-subject" class="select select-sm">
+              ${bucketObj.code === 'Architecture' ? '<option value="">-- Hold for Clarification --</option>' : ''}
+              ${subjectChoices.map((s) => `<option value="${s.code}" ${s.code === draftSubject ? 'selected' : ''}>${esc(s.label)}</option>`).join('')}
+            </select>
+          </div>
+          <div>
+            <label class="field-label" for="ss-lighting">Target Lighting</label>
+            <select id="ss-lighting" class="select select-sm">
+              ${LIGHTING_CATEGORIES.map((l) => `<option value="${l.code}" ${l.code === draftLighting ? 'selected' : ''}>${l.code} — ${esc(l.desc)}</option>`).join('')}
+            </select>
+          </div>
+        </div>
+
+        <div style="padding:11px 12px; border-radius:11px; background:var(--accent-soft); border:1px solid #BFDBFE; font-size:0.8rem; color:#1E3A8A;">
+          <strong>Pre-Capture Reminders:</strong> Native Camera app only (iPhone: <em>Most Compatible</em> .JPG) • Pick from Photos via <em>Options → Format: Current / All Photos Data</em> (or <em>Files</em>) • Capture anonymous consent if people or pets appear.
+        </div>
+
+        <label style="display:flex; align-items:center; gap:8px; font-size:0.84rem; font-weight:600; cursor:pointer;">
+          <input id="ss-create-first" type="checkbox" checked>
+          Create first Set immediately &amp; open Pre-Capture Photo Guide
+        </label>
+
+        <div class="row-gap" style="justify-content: flex-end;">
+          <button id="btn-cancel-ss" class="btn btn-secondary" type="button">Cancel</button>
+          <button class="btn btn-primary" type="submit">▶ Begin Session</button>
+        </div>
+      </form>
+    `);
+
+    document.getElementById('btn-close-modal')?.addEventListener('click', closeModal);
+    document.getElementById('btn-cancel-ss')?.addEventListener('click', closeModal);
+
+    document.getElementById('ss-collector')?.addEventListener('input', (e) => { draftCollector = e.target.value; });
+    document.getElementById('ss-device')?.addEventListener('change', (e) => { draftDevice = e.target.value; });
+    document.getElementById('ss-lighting')?.addEventListener('change', (e) => { draftLighting = e.target.value; });
+    document.getElementById('ss-subject')?.addEventListener('change', (e) => { draftSubject = e.target.value; });
+    document.getElementById('ss-bucket')?.addEventListener('change', (e) => {
+      draftBucket = e.target.value;
+      const b = BUCKET_MAP[draftBucket];
+      draftSubject = b ? b.defaultClientSubject : '';
+      renderSessionForm();
+    });
+
+    document.getElementById('form-start-session')?.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const createFirst = Boolean(document.getElementById('ss-create-first')?.checked);
+      const collectorId = (document.getElementById('ss-collector').value || '').trim() || 'Collector-1';
+      const deviceId = document.getElementById('ss-device').value;
+      const collectionBucket = document.getElementById('ss-bucket').value;
+      const subjectCategory = document.getElementById('ss-subject').value;
+      const lightingCategory = document.getElementById('ss-lighting').value;
+
+      state.newSetDraft = {
+        collectionBucket,
+        subjectCategory,
+        lightingCategory,
+        deviceId,
+        notes: ''
+      };
+
+      const sessionObj = {
+        id: generateUid('sess'),
+        startedAt: new Date().toISOString(),
+        collectorId,
+        deviceId,
+        collectionBucket,
+        subjectCategory,
+        lightingCategory,
+        setIds: []
+      };
+
+      await db.setMetaKey('activeCollectorId', collectorId);
+
+      let firstSet = null;
+      if (createFirst) {
+        firstSet = await db.createSet(state.newSetDraft);
+        sessionObj.setIds.push(firstSet.setId);
+      }
+
+      await db.setMetaKey('activeSession', sessionObj);
+      await refreshData();
+      closeModal();
+
+      if (firstSet) {
+        if (!firstSet.isDraft) state.selectedExportSetIds.add(firstSet.setId);
+        state.activeSetId = firstSet.setId;
+      }
+      state.tab = 'sets';
+      document.querySelectorAll('.nav-item').forEach((btn) => {
+        btn.classList.toggle('active', btn.dataset.tab === 'sets');
+      });
+      render();
+      showToast(`Collection session started (${collectorId} • ${deviceId}).`, 'pass');
+
+      if (createFirst) {
+        openShootingGuideModal({
+          bucketCode: collectionBucket,
+          lightingCode: lightingCategory,
+          setFolderName: firstSet ? computeSetFolderName(firstSet) : ''
+        });
+      }
+    });
+  };
+
+  renderSessionForm();
+}
+
+function openEndSessionModal() {
+  const active = state.meta?.activeSession;
+  if (!active) {
+    openStartSessionModal();
+    return;
+  }
+
+  const sessionSetIds = new Set(active.setIds || []);
+  const sessionSets = state.sets.filter((s) => sessionSetIds.has(s.setId));
+  const sessionImages = state.images.filter((i) => sessionSetIds.has(i.setId) && !isImageSuperseded(i));
+  const exifOk = sessionImages.filter((i) => i.exif?.status === 'OK').length;
+  const elapsed = formatSessionElapsed(active.startedAt);
+
+  openModal(`
+    <div class="section-header">
+      <div>
+        <h2 class="section-title">Active Collection Session Summary</h2>
+        <p class="section-subtitle">${esc(active.collectorId)} • ${esc(active.deviceId)} • Started ${esc(formatShortDate(active.startedAt))}</p>
+      </div>
+      <button id="btn-close-modal" class="btn btn-ghost btn-sm" type="button">Close</button>
+    </div>
+
+    <div class="stat-tiles">
+      <div class="stat-tile">
+        <div class="stat-tile-num session-timer-text">${esc(elapsed)}</div>
+        <div class="stat-tile-label">Session Duration</div>
+      </div>
+      <div class="stat-tile">
+        <div class="stat-tile-num">${sessionSets.length}</div>
+        <div class="stat-tile-label">Sets Created</div>
+      </div>
+      <div class="stat-tile">
+        <div class="stat-tile-num">${sessionImages.length}</div>
+        <div class="stat-tile-label">Photos Imported</div>
+      </div>
+      <div class="stat-tile">
+        <div class="stat-tile-num">${exifOk}/${sessionImages.length}</div>
+        <div class="stat-tile-label">EXIF Verified</div>
+      </div>
+    </div>
+
+    <div class="stack-sm" style="margin-top: 14px;">
+      <div class="row-gap">
+        <button id="btn-end-open-supa" class="btn btn-secondary btn-sm" type="button">Go to Supabase Sync</button>
+        <button id="btn-end-open-export" class="btn btn-secondary btn-sm" type="button">Go to Delivery &amp; Backups</button>
+      </div>
+      <div class="row-gap" style="justify-content: flex-end; margin-top: 10px; padding-top: 10px; border-top: 1px solid var(--border);">
+        <button id="btn-keep-session" class="btn btn-secondary" type="button">Keep Session Running</button>
+        <button id="btn-finish-session" class="btn btn-danger" type="button">Finish &amp; End Session</button>
+      </div>
+    </div>
+  `);
+
+  document.getElementById('btn-close-modal')?.addEventListener('click', closeModal);
+  document.getElementById('btn-keep-session')?.addEventListener('click', closeModal);
+  document.getElementById('btn-end-open-supa')?.addEventListener('click', () => {
+    closeModal();
+    state.exportSubTab = 'supabase';
+    setActiveTab('devices-export');
+  });
+  document.getElementById('btn-end-open-export')?.addEventListener('click', () => {
+    closeModal();
+    state.exportSubTab = 'delivery';
+    setActiveTab('devices-export');
+  });
+  document.getElementById('btn-finish-session')?.addEventListener('click', async () => {
+    const history = Array.isArray(state.meta?.sessionHistory) ? [...state.meta.sessionHistory] : [];
+    history.unshift({
+      ...active,
+      endedAt: new Date().toISOString(),
+      setCount: sessionSets.length,
+      imageCount: sessionImages.length
+    });
+    await db.setMetaKey('sessionHistory', history.slice(0, 50));
+    await db.setMetaKey('activeSession', null);
+    await refreshData();
+    closeModal();
+    showToast(`Session closed (${sessionSets.length} Sets, ${sessionImages.length} photos).`, 'info');
+    render();
+  });
+}
+
+/* ============================================================================
  * APP BOOTSTRAP
  * ========================================================================== */
 async function init() {
@@ -3642,6 +4032,10 @@ async function init() {
     updatePreflightBanner();
   });
 
+  headerSessionBtn?.addEventListener('click', () => {
+    if (state.meta?.activeSession) openEndSessionModal();
+    else openStartSessionModal();
+  });
   document.getElementById('btn-open-guide')?.addEventListener('click', () => openShootingGuideModal());
   document.getElementById('btn-open-settings')?.addEventListener('click', openSettingsModal);
   offlineBtn?.addEventListener('click', openOfflineDiagnosticsModal);
@@ -3667,6 +4061,9 @@ async function init() {
 
   await refreshOfflineStatus();
   render();
+  setInterval(() => {
+    if (state.meta?.activeSession) updateSessionHeaderAndTimers();
+  }, 1000);
 }
 
 init().catch((err) => {

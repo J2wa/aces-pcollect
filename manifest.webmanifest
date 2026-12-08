@@ -1,13 +1,13 @@
 {
-  "name": "Blur Dataset Companion",
-  "short_name": "BlurOrganizer",
-  "description": "Zero-dependency, offline-capable iOS-first companion organizer for Smartphone Blur Image Data Collection.",
+  "name": "ACES Blur Collector",
+  "short_name": "ACES Blur",
+  "description": "ACES Intelligence zero-dependency, offline-capable iOS-first companion organizer for Smartphone Blur Image Data Collection.",
   "start_url": "./index.html",
   "scope": "./",
   "display": "standalone",
   "orientation": "portrait-primary",
-  "background_color": "#F5F5F7",
-  "theme_color": "#0071E3",
+  "background_color": "#F6F8FC",
+  "theme_color": "#0A3594",
   "icons": [
     {
       "src": "./assets/icon-192.png",

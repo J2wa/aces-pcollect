@@ -207,7 +207,8 @@ export async function getMeta() {
     activeSession: null,
     sessionHistory: [],
     aiConfig: { autoCheckOnImport: false, model: 'gemini-2.5-flash' },
-    pendingQaUploadSessionIds: []
+    pendingQaUploadSessionIds: [],
+    pendingQaUploadSetIds: []
   };
   for (const row of rows) {
     map[row.key] = row.value;
@@ -216,6 +217,7 @@ export async function getMeta() {
   if (!Array.isArray(map.retiredSetIds)) map.retiredSetIds = [];
   if (!Array.isArray(map.sessionHistory)) map.sessionHistory = [];
   if (!Array.isArray(map.pendingQaUploadSessionIds)) map.pendingQaUploadSessionIds = [];
+  if (!Array.isArray(map.pendingQaUploadSetIds)) map.pendingQaUploadSetIds = [];
   if (!map.aiConfig || typeof map.aiConfig !== 'object') {
     map.aiConfig = { autoCheckOnImport: false, model: 'gemini-2.5-flash' };
   }

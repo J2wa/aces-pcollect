@@ -103,6 +103,44 @@ function encodeStoragePath(objectPath) {
     .join('/');
 }
 
+export function buildOriginalStoragePath(workspaceId = 'default', img) {
+  const safeName = String(img?.originalFileName || 'photo.jpg').replace(/[\\/]+/g, '_');
+  return `${workspaceId || 'default'}/${img?.setId || 'Unassigned'}/${img?.id || 'img'}_${safeName}`;
+}
+
+export function buildThumbStoragePath(workspaceId = 'default', img) {
+  return `${workspaceId || 'default'}/_thumbs/${img?.id || 'img'}.jpg`;
+}
+
+export function resolveImageStoragePath(workspaceId = 'default', img) {
+  return img?.storagePath || buildOriginalStoragePath(workspaceId, img);
+}
+
+export function resolveThumbStoragePath(workspaceId = 'default', img) {
+  return img?.thumbStoragePath || buildThumbStoragePath(workspaceId, img);
+}
+
+function dataUrlToUint8Array(dataUrl) {
+  if (typeof dataUrl !== 'string') return null;
+  const idx = dataUrl.indexOf(',');
+  const b64 = idx >= 0 ? dataUrl.slice(idx + 1) : dataUrl;
+  if (!b64) return null;
+  try {
+    if (typeof atob === 'function') {
+      const bin = atob(b64);
+      const out = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+      return out;
+    }
+    if (typeof Buffer !== 'undefined') {
+      return new Uint8Array(Buffer.from(b64, 'base64'));
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
 export async function pushWorkspaceToSupabase({
   url,
   anonKey,
@@ -119,7 +157,9 @@ export async function pushWorkspaceToSupabase({
   conflicts = [],
   sessionHistory = null,
   rawBuffersByImageId = new Map(),
+  thumbnailsByImageId = new Map(),
   uploadOriginals = false,
+  uploadThumbnails = true,
   uploadConsents = false,
   onlySetIds = null,
   strictStorage = false,
@@ -146,6 +186,7 @@ export async function pushWorkspaceToSupabase({
   let storageUploaded = 0;
   let consentStorageUploaded = 0;
   const storagePathsByImageId = {};
+  const thumbPathsByImageId = {};
   const consentPathsById = {};
   const storageErrors = [];
 
@@ -153,8 +194,7 @@ export async function pushWorkspaceToSupabase({
     for (const img of targetImages) {
       const buf = rawBuffersByImageId.get(img.id);
       if (!buf) continue;
-      const safeName = String(img.originalFileName || 'photo.jpg').replace(/[\\/]+/g, '_');
-      const objectPath = `${workspaceId}/${img.setId}/${img.id}_${safeName}`;
+      const objectPath = buildOriginalStoragePath(workspaceId, img);
       const upRes = await fetch(`${baseUrl}/storage/v1/object/aces-originals/${encodeStoragePath(objectPath)}`, {
         method: 'POST',
         headers: {
@@ -170,6 +210,32 @@ export async function pushWorkspaceToSupabase({
         storagePathsByImageId[img.id] = objectPath;
       } else {
         storageErrors.push({ type: 'original', id: img.id, status: upRes.status, path: objectPath });
+      }
+    }
+  }
+
+  if (uploadOriginals && uploadThumbnails && thumbnailsByImageId && thumbnailsByImageId.size > 0) {
+    for (const img of targetImages) {
+      const thumbDataUrl = thumbnailsByImageId.get(img.id);
+      const thumbBytes = dataUrlToUint8Array(thumbDataUrl);
+      if (!thumbBytes || thumbBytes.byteLength === 0) continue;
+      const tPath = buildThumbStoragePath(workspaceId, img);
+      try {
+        const tRes = await fetch(`${baseUrl}/storage/v1/object/aces-originals/${encodeStoragePath(tPath)}`, {
+          method: 'POST',
+          headers: {
+            apikey: key,
+            Authorization: `Bearer ${key}`,
+            'Content-Type': 'image/jpeg',
+            'x-upsert': 'true'
+          },
+          body: thumbBytes
+        });
+        if (tRes.ok) {
+          thumbPathsByImageId[img.id] = tPath;
+        }
+      } catch {
+        // Non-fatal: full original upload still enables thumbnail generation
       }
     }
   }
@@ -280,6 +346,12 @@ export async function pushWorkspaceToSupabase({
     'aces_images',
     targetImages.map((i) => {
       const recordedPath = storagePathsByImageId[i.id] || i.storagePath || null;
+      const recordedThumbPath = thumbPathsByImageId[i.id] || i.thumbStoragePath || null;
+      const nextPayload = {
+        ...i,
+        ...(recordedPath ? { storagePath: recordedPath } : {}),
+        ...(recordedThumbPath ? { thumbStoragePath: recordedThumbPath } : {})
+      };
       return {
         id: i.id,
         workspace_id: workspaceId,
@@ -288,7 +360,7 @@ export async function pushWorkspaceToSupabase({
         qa_status: i.qaStatus || i.qcStatus || 'Awaiting QA',
         client_status: i.clientStatus || 'Not Delivered',
         revision: Number(i.revision) || 1,
-        payload: recordedPath ? { ...i, storagePath: recordedPath } : i,
+        payload: nextPayload,
         updated_at: new Date().toISOString()
       };
     }),
@@ -353,6 +425,7 @@ export async function pushWorkspaceToSupabase({
     storageUploaded,
     consentStorageUploaded,
     storagePathsByImageId,
+    thumbPathsByImageId,
     consentPathsById,
     storageErrors,
     syncedAt: new Date().toISOString()
@@ -382,6 +455,15 @@ export async function downloadOriginalFromSupabaseStorage({
   } catch {
     return null;
   }
+}
+
+export async function downloadConsentPngFromSupabaseStorage({ url, anonKey, objectPath }) {
+  return downloadOriginalFromSupabaseStorage({
+    url,
+    anonKey,
+    objectPath,
+    bucket: 'aces-consents'
+  });
 }
 
 export async function pullWorkspaceFromSupabase({ url, anonKey, workspaceId = 'default' }) {

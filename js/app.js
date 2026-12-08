@@ -16,6 +16,15 @@ import {
   SUBJECT_CATEGORIES,
   TARGET_SET_IMAGES
 } from './constants.js';
+import {
+  checkAdminSession,
+  loginAdmin,
+  logoutAdmin
+} from './admin-auth-client.js';
+import {
+  COLLECTOR_WORKFLOW_STEPS,
+  computeCollectorWorkflowState
+} from './collector-workflow.js';
 import { SignaturePadController, renderConsentRecordPng } from './consent-pad.js';
 import {
   buildAssignmentFile,
@@ -61,10 +70,14 @@ import { inspectOfflineCapabilities } from './offline-status.js';
 import { computeQuotaMetrics } from './quotas.js';
 import { buildShootingGuideHtml } from './shooting-guide.js';
 import {
+  buildOriginalStoragePath,
+  downloadConsentPngFromSupabaseStorage,
   downloadOriginalFromSupabaseStorage,
   fetchPublicVercelConfig,
   pullWorkspaceFromSupabase,
   pushWorkspaceToSupabase,
+  resolveImageStoragePath,
+  resolveThumbStoragePath,
   testSupabaseConnection
 } from './supabase-client.js';
 import {
@@ -87,6 +100,7 @@ const state = {
   setFilter: 'all',
   photoFilter: 'all',
   qaQueueFilter: 'awaiting',
+  adminGallerySetFilter: 'all',
   newSetDraft: {
     collectionBucket: 'FoodDaily',
     subjectCategory: 'DailyObject',
@@ -107,6 +121,17 @@ const state = {
   exportSelectInitialized: false,
   offlineStatus: null,
   supabaseTestResult: null,
+  adminAuth: {
+    authenticated: false,
+    role: 'collector',
+    email: null,
+    mode: null
+  },
+  cloudThumbLoading: new Set(),
+  cloudThumbFailed: new Set(),
+  submittingSetId: null,
+  lightboxZoom: 1,
+  lightboxObjectUrls: [],
   geminiServerEnabled: false,
   geminiModel: 'gemini-2.5-flash',
   aiBusy: false,
@@ -128,6 +153,20 @@ const modalBackdrop = document.getElementById('modal-backdrop');
 const modalPanel = document.getElementById('modal-panel');
 const offlineBtn = document.getElementById('btn-offline-status');
 const headerSessionBtn = document.getElementById('btn-header-session');
+const adminAuthBtn = document.getElementById('btn-admin-auth');
+
+function updateAdminHeaderUi() {
+  if (!adminAuthBtn) return;
+  if (state.adminAuth?.authenticated) {
+    adminAuthBtn.textContent = 'Admin ✓';
+    adminAuthBtn.className = 'btn btn-pass btn-sm';
+    adminAuthBtn.title = `Signed in as ${state.adminAuth.email || 'Admin'}`;
+  } else {
+    adminAuthBtn.textContent = 'Admin Login';
+    adminAuthBtn.className = 'btn btn-secondary btn-sm';
+    adminAuthBtn.title = 'Sign in as Admin for QA review, full image gallery & client exports';
+  }
+}
 
 function formatSessionElapsed(startedAtIso) {
   if (!startedAtIso) return '00:00';
@@ -151,7 +190,7 @@ function updateSessionHeaderAndTimers() {
       headerSessionBtn.textContent = `Session · ${elapsed}`;
       headerSessionBtn.className = 'btn btn-pass btn-sm mono';
     } else {
-      headerSessionBtn.textContent = 'Start Session';
+      headerSessionBtn.textContent = 'Start Set';
       headerSessionBtn.className = 'btn btn-primary btn-sm';
     }
   }
@@ -244,6 +283,11 @@ function setActiveTab(tab) {
   render();
 }
 
+function clearLightboxObjectUrls() {
+  for (const u of (state.lightboxObjectUrls || [])) URL.revokeObjectURL(u);
+  state.lightboxObjectUrls = [];
+}
+
 function clearReviewObjectUrls() {
   for (const u of state.reviewPane.objectUrls) URL.revokeObjectURL(u);
   state.reviewPane.objectUrls = [];
@@ -254,6 +298,7 @@ function closeModal() {
     state.activeSigPad.destroy();
     state.activeSigPad = null;
   }
+  clearLightboxObjectUrls();
   modalBackdrop.classList.add('hidden');
   modalPanel.className = 'modal-panel';
   modalPanel.innerHTML = '';
@@ -425,18 +470,21 @@ async function syncSessionUploadState(sessionRecord, { uploadOriginals = true } 
 
 async function retryPendingQaUploads({ silent = false } = {}) {
   if (qaRetryInFlight) return;
-  const pendingIds = Array.isArray(state.meta?.pendingQaUploadSessionIds)
+  const pendingSessions = Array.isArray(state.meta?.pendingQaUploadSessionIds)
     ? [...state.meta.pendingQaUploadSessionIds]
     : [];
+  const pendingSets = Array.isArray(state.meta?.pendingQaUploadSetIds)
+    ? [...state.meta.pendingQaUploadSetIds]
+    : [];
   const supaCfg = state.meta?.supabaseConfig || {};
-  if (pendingIds.length === 0 || !supaCfg.url || !supaCfg.anonKey) return;
+  if ((pendingSessions.length === 0 && pendingSets.length === 0) || !supaCfg.url || !supaCfg.anonKey) return;
   if (typeof navigator !== 'undefined' && !navigator.onLine) return;
 
   qaRetryInFlight = true;
   let uploadedCount = 0;
   try {
     const historyById = new Map((state.meta?.sessionHistory || []).map((s) => [s.id, s]));
-    for (const sid of pendingIds) {
+    for (const sid of pendingSessions) {
       const sess = historyById.get(sid);
       if (!sess) {
         const cur = new Set(state.meta?.pendingQaUploadSessionIds || []);
@@ -448,8 +496,12 @@ async function retryPendingQaUploads({ silent = false } = {}) {
       const res = await syncSessionUploadState(sess, { uploadOriginals: true });
       if (res.ok) uploadedCount++;
     }
+    for (const setId of pendingSets) {
+      const res = await submitSetForQa(setId, { silent: true });
+      if (res.ok) uploadedCount++;
+    }
     if (uploadedCount > 0) {
-      showToast(`Auto-uploaded ${uploadedCount} queued session(s) to Supabase for QA Review.`, 'pass', 4500);
+      showToast(`Auto-uploaded ${uploadedCount} queued item(s) to Supabase for QA Review.`, 'pass', 4500);
       render();
     } else if (!silent) {
       showToast('Queued QA uploads still waiting — check Supabase or network status.', 'warn');
@@ -459,17 +511,45 @@ async function retryPendingQaUploads({ silent = false } = {}) {
   }
 }
 
+function arrayBufferToJpegDataUrl(buf) {
+  try {
+    const bytes = buf instanceof Uint8Array ? buf : new Uint8Array(buf);
+    const chunkSize = 8192;
+    let binary = '';
+    for (let i = 0; i < bytes.length; i += chunkSize) {
+      binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
+    }
+    return `data:image/jpeg;base64,${btoa(binary)}`;
+  } catch {
+    return null;
+  }
+}
+
+function patchCloudThumbDomSlots(imgId, thumbUrl) {
+  if (typeof document === 'undefined' || !thumbUrl) return;
+  document.querySelectorAll(`[data-cloud-thumb-slot="${CSS.escape(imgId)}"]`).forEach((slot) => {
+    const existingImg = slot.querySelector('img');
+    if (existingImg) {
+      existingImg.src = thumbUrl;
+    } else {
+      slot.innerHTML = `<img src="${thumbUrl}" alt="Uploaded preview">`;
+    }
+  });
+}
+
 async function ensureLocalOriginalBuffer(img) {
   if (!img?.id) return null;
   let buf = await db.getRawFileBuffer(img.id);
   if (buf) return buf;
 
   const supaCfg = state.meta?.supabaseConfig || {};
-  if (img.storagePath && supaCfg.url && supaCfg.anonKey && navigator.onLine) {
+  const wsId = supaCfg.workspaceId || 'default';
+  const candidatePath = resolveImageStoragePath(wsId, img);
+  if (candidatePath && supaCfg.url && supaCfg.anonKey && (typeof navigator === 'undefined' || navigator.onLine)) {
     buf = await downloadOriginalFromSupabaseStorage({
       url: supaCfg.url,
       anonKey: supaCfg.anonKey,
-      objectPath: img.storagePath
+      objectPath: candidatePath
     });
     if (buf) {
       let thumbUrl = state.thumbnails.get(img.id) || null;
@@ -477,11 +557,535 @@ async function ensureLocalOriginalBuffer(img) {
         thumbUrl = await createUiThumbnail(buf, 'image/jpeg').catch(() => null);
       }
       await db.saveRawFileAndThumb({ imageId: img.id, rawBuffer: buf, thumbnailDataUrl: thumbUrl });
-      if (thumbUrl) state.thumbnails.set(img.id, thumbUrl);
+      if (thumbUrl) {
+        state.thumbnails.set(img.id, thumbUrl);
+        patchCloudThumbDomSlots(img.id, thumbUrl);
+      }
       return buf;
     }
   }
   return null;
+}
+
+async function hydrateMissingRemoteThumbnails(imagesToLoad = state.images) {
+  const supaCfg = state.meta?.supabaseConfig || {};
+  if (!supaCfg.url || !supaCfg.anonKey) return;
+  if (typeof navigator !== 'undefined' && !navigator.onLine) return;
+
+  const wsId = supaCfg.workspaceId || 'default';
+  const queue = (imagesToLoad || []).filter(
+    (img) =>
+      img?.id &&
+      !isImageSuperseded(img) &&
+      !state.thumbnails.has(img.id) &&
+      !state.cloudThumbLoading.has(img.id) &&
+      !state.cloudThumbFailed.has(img.id) &&
+      img.exif?.format !== 'HEIC'
+  );
+  if (queue.length === 0) return;
+
+  const workerCount = Math.min(3, queue.length);
+  let cursor = 0;
+
+  const runWorker = async () => {
+    while (cursor < queue.length) {
+      const img = queue[cursor++];
+      if (!img || state.thumbnails.has(img.id) || state.cloudThumbLoading.has(img.id)) continue;
+      state.cloudThumbLoading.add(img.id);
+      try {
+        // 1. Check local IndexedDB rawFiles first in case thumbnail simply wasn't saved
+        const localBuf = await db.getRawFileBuffer(img.id);
+        if (localBuf) {
+          const thumbUrl = await createUiThumbnail(localBuf, 'image/jpeg').catch(() => null);
+          if (thumbUrl) {
+            await db.saveRawFileAndThumb({ imageId: img.id, thumbnailDataUrl: thumbUrl });
+            state.thumbnails.set(img.id, thumbUrl);
+            patchCloudThumbDomSlots(img.id, thumbUrl);
+            continue;
+          }
+        }
+
+        // 2. Try fast _thumbs/{id}.jpg preview in Supabase Storage
+        const thumbPath = resolveThumbStoragePath(wsId, img);
+        const thumbBuf = await downloadOriginalFromSupabaseStorage({
+          url: supaCfg.url,
+          anonKey: supaCfg.anonKey,
+          objectPath: thumbPath
+        });
+        if (thumbBuf && thumbBuf.byteLength > 0) {
+          const thumbUrl = arrayBufferToJpegDataUrl(thumbBuf);
+          if (thumbUrl) {
+            await db.saveRawFileAndThumb({ imageId: img.id, thumbnailDataUrl: thumbUrl });
+            state.thumbnails.set(img.id, thumbUrl);
+            patchCloudThumbDomSlots(img.id, thumbUrl);
+            continue;
+          }
+        }
+
+        // 3. Fallback to full original in aces-originals/{wsId}/{setId}/{id}_{fileName}
+        const origBuf = await ensureLocalOriginalBuffer(img);
+        if (!origBuf) {
+          state.cloudThumbFailed.add(img.id);
+        }
+      } catch {
+        state.cloudThumbFailed.add(img.id);
+      } finally {
+        state.cloudThumbLoading.delete(img.id);
+      }
+    }
+  };
+
+  await Promise.all(Array.from({ length: workerCount }, () => runWorker()));
+}
+
+async function pullFromSupabaseAndHydrate({ silent = false } = {}) {
+  const c = state.meta?.supabaseConfig || {};
+  if (!c.url || !c.anonKey) {
+    if (!silent) showToast('Supabase credentials are not configured.', 'warn');
+    return null;
+  }
+  try {
+    const pulled = await pullWorkspaceFromSupabase({
+      url: c.url,
+      anonKey: c.anonKey,
+      workspaceId: c.workspaceId || 'default'
+    });
+    await db.applySupabasePull(pulled);
+    state.cloudThumbFailed.clear();
+    await refreshData();
+    if (!silent) {
+      showToast(`Pulled ${pulled.sets.length} Set(s) & ${pulled.images.length} uploaded photo(s) from Supabase.`, 'pass');
+    }
+    render();
+    hydrateMissingRemoteThumbnails(state.images);
+    return pulled;
+  } catch (err) {
+    if (!silent) showToast(`Cloud pull failed: ${err.message}`, 'danger', 4500);
+    return null;
+  }
+}
+
+async function submitSetForQa(setId, { silent = false } = {}) {
+  const freshMeta = await db.getMeta();
+  const set = (await db.getSet(setId)) || state.sets.find((s) => s.setId === setId);
+  if (!set) return { ok: false, reason: 'Set not found.' };
+
+  const setImages = state.images.filter((i) => i.setId === setId);
+  const setConsents = state.consents.filter(
+    (c) => c.setId === setId || (Array.isArray(c.setIds) && c.setIds.includes(setId))
+  );
+  const workflow = computeCollectorWorkflowState(set, setImages, setConsents);
+  if (!workflow.readyToSubmit) {
+    if (!silent) {
+      showToast('Resolve flagged blockers, minimum 5 JPGs, sharp ref, and required consent before submitting.', 'warn', 4500);
+    }
+    return { ok: false, reason: 'Set checks incomplete.' };
+  }
+
+  state.submittingSetId = setId;
+  const nowIso = new Date().toISOString();
+  const namedById = new Map(workflow.validation.computedNames.map((it) => [it.imageId, it]));
+  const updatedImgs = setImages.map((img) => {
+    const named = namedById.get(img.id);
+    if (!named || named.superseded || named.testFixture) return img;
+    return {
+      ...img,
+      deliveryFileName: named.fileName,
+      deliveryRelativePath: named.relativePath,
+      submittedForQaAt: img.submittedForQaAt || nowIso,
+      qaStatus: img.qaStatus || 'Awaiting QA'
+    };
+  });
+  if (updatedImgs.length > 0) {
+    await db.updateImagesBatch(updatedImgs);
+  }
+
+  const updateSetQueue = async (statusLabel, extra = {}, queueAction = 'none') => {
+    const curSet = (await db.getSet(setId)) || set;
+    await db.updateSet({
+      ...curSet,
+      submissionStatus: statusLabel,
+      ...extra,
+      updatedAt: new Date().toISOString()
+    });
+    const m = await db.getMeta();
+    const q = new Set(m.pendingQaUploadSetIds || []);
+    if (queueAction === 'enqueue') q.add(setId);
+    if (queueAction === 'dequeue') q.delete(setId);
+    await db.setMetaKey('pendingQaUploadSetIds', Array.from(q));
+    await refreshData();
+  };
+
+  try {
+    const supaCfg = freshMeta.supabaseConfig || {};
+    if (!supaCfg.url || !supaCfg.anonKey) {
+      await updateSetQueue('Queued for upload', { lastUploadError: 'Supabase not configured' }, 'enqueue');
+      if (!silent) showToast(`${set.setId} queued for upload (configure Supabase first).`, 'warn', 4500);
+      return { ok: false, queued: true, reason: 'Supabase not configured.' };
+    }
+    if (typeof navigator !== 'undefined' && !navigator.onLine) {
+      await updateSetQueue('Queued for upload', { lastUploadError: 'Device offline' }, 'enqueue');
+      if (!silent) showToast(`${set.setId} named & Queued for upload — will auto-submit when online.`, 'warn', 4500);
+      return { ok: false, queued: true, reason: 'Device offline.' };
+    }
+
+    const activeImgs = updatedImgs.filter((i) => !isImageSuperseded(i) && !i.isTestFixture);
+    const rawMap = await db.getRawFilesMap(activeImgs.map((i) => i.id));
+    if (activeImgs.length > 0 && rawMap.size < activeImgs.length) {
+      for (const im of activeImgs) {
+        if (!rawMap.has(im.id)) {
+          const downloaded = await ensureLocalOriginalBuffer(im);
+          if (downloaded) rawMap.set(im.id, downloaded);
+        }
+      }
+    }
+    if (activeImgs.length > 0 && rawMap.size === 0) {
+      throw new Error('Original image bytes not found in local IndexedDB or remote Storage.');
+    }
+
+    const res = await pushWorkspaceToSupabase({
+      url: supaCfg.url,
+      anonKey: supaCfg.anonKey,
+      workspaceId: supaCfg.workspaceId || 'default',
+      campaign: state.meta?.campaign,
+      governance: state.meta?.governance,
+      meta: state.meta,
+      devices: state.devices,
+      allocations: state.allocations,
+      sets: state.sets.map((s) => (
+        s.setId === setId ? { ...s, submissionStatus: 'Submitted for QA', submittedForQaAt: nowIso, lastUploadError: null } : s
+      )),
+      images: state.images.map((im) => updatedImgs.find((u) => u.id === im.id) || im),
+      consents: state.consents,
+      sessionHistory: state.meta?.sessionHistory || [],
+      rawBuffersByImageId: rawMap,
+      thumbnailsByImageId: state.thumbnails,
+      uploadOriginals: true,
+      uploadThumbnails: true,
+      uploadConsents: true,
+      onlySetIds: [setId],
+      strictStorage: true
+    });
+
+    const imgsWithPaths = updatedImgs.map((im) => ({
+      ...im,
+      ...(res.storagePathsByImageId?.[im.id] ? { storagePath: res.storagePathsByImageId[im.id] } : {}),
+      ...(res.thumbPathsByImageId?.[im.id] ? { thumbStoragePath: res.thumbPathsByImageId[im.id] } : {}),
+      uploadedForQaAt: res.syncedAt
+    }));
+    await db.updateImagesBatch(imgsWithPaths);
+
+    for (const [cid, pngStoragePath] of Object.entries(res.consentPathsById || {})) {
+      const cObj = state.consents.find((c) => c.id === cid);
+      if (cObj) await db.saveConsent({ ...cObj, pngStoragePath });
+    }
+
+    await updateSetQueue(
+      'Submitted for QA',
+      { submittedForQaAt: res.syncedAt, lastUploadError: null },
+      'dequeue'
+    );
+
+    if (!silent) {
+      showToast(
+        `${workflow.folderName} — Submitted for QA (${res.storageUploaded} original(s) & metadata verified).`,
+        'pass',
+        5000
+      );
+    }
+    return { ok: true, ...res };
+  } catch (err) {
+    await updateSetQueue(
+      'Queued for upload',
+      { lastUploadError: err?.message || 'Upload error' },
+      'enqueue'
+    );
+    if (!silent) {
+      showToast(`Upload failed (${err?.message || 'error'}). Set marked Queued for upload.`, 'warn', 5000);
+    }
+    return { ok: false, queued: true, reason: err?.message || 'Upload error' };
+  } finally {
+    state.submittingSetId = null;
+  }
+}
+
+async function applyAdminQaAction(set, img, qaStatus, reshootReason = '') {
+  const reviewer = state.adminAuth?.authenticated
+    ? `Admin (${state.adminAuth.email})`
+    : (state.meta?.activeReviewerId || 'Reviewer-1');
+  const nextImg = {
+    ...img,
+    qaStatus,
+    qcStatus: qaStatus === 'Internally Approved' ? 'Pass' : (qaStatus === 'Needs Reshoot' ? 'Needs Re-shoot' : 'Pending'),
+    qaReviewerId: reviewer,
+    collectorEscalatedToQa: false,
+    ...(reshootReason ? { reshootReason } : {}),
+    revision: (Number(img.revision) || 1) + 1
+  };
+  await db.updateImage(nextImg);
+  await refreshData();
+
+  const supaCfg = state.meta?.supabaseConfig || {};
+  if (supaCfg.url && supaCfg.anonKey && navigator.onLine) {
+    try {
+      await pushWorkspaceToSupabase({
+        url: supaCfg.url,
+        anonKey: supaCfg.anonKey,
+        workspaceId: supaCfg.workspaceId || 'default',
+        campaign: state.meta?.campaign,
+        governance: state.meta?.governance,
+        meta: state.meta,
+        devices: state.devices,
+        allocations: state.allocations,
+        sets: set ? [set] : [],
+        images: [nextImg],
+        consents: [],
+        sessionHistory: state.meta?.sessionHistory || [],
+        uploadOriginals: false,
+        onlySetIds: set ? [set.setId] : [img.setId]
+      });
+    } catch {
+      // Offline / network errors still preserve local IndexedDB update
+    }
+  }
+  return nextImg;
+}
+
+async function openFullImagePreviewModal(set, img) {
+  if (!img) return;
+  const isAdmin = Boolean(state.adminAuth?.authenticated);
+  const folderName = set ? computeSetFolderName(set) : img.setId;
+  const cachedThumb = state.thumbnails.get(img.id) || '';
+  state.lightboxZoom = 1;
+
+  modalBackdrop.classList.remove('hidden');
+  modalPanel.className = 'modal-panel modal-lightbox';
+  modalPanel.innerHTML = `
+    <div class="section-header" style="margin-bottom: 10px;">
+      <div style="min-width:0;">
+        <h2 class="section-title mono" style="color:#F8FAFC; font-size:0.96rem; word-break:break-all;">
+          ${esc(folderName)}/${esc(img.deliveryFileName || img.originalFileName || img.id)}
+        </h2>
+        <p class="section-subtitle" style="color:#94A3B8;">
+          Original: ${esc(img.originalFileName)} • ${formatBytes(img.byteLength)} • EXIF: ${esc(img.exif?.status || 'Unknown')}
+        </p>
+      </div>
+      <div class="row-gap">
+        <button id="btn-lb-zoom-fit" class="btn btn-secondary btn-sm" type="button">Fit</button>
+        <button id="btn-lb-zoom-100" class="btn btn-secondary btn-sm" type="button">100%</button>
+        <button id="btn-lb-zoom-200" class="btn btn-secondary btn-sm" type="button">200%</button>
+        <button id="btn-close-modal" class="btn btn-ghost btn-sm" type="button" style="color:#E2E8F0;">Close</button>
+      </div>
+    </div>
+
+    <div id="lb-stage" class="lightbox-stage">
+      ${cachedThumb
+        ? `<img id="lb-img" src="${cachedThumb}" alt="${esc(img.originalFileName)}">`
+        : `<div id="lb-loading" style="color:#94A3B8; font-size:0.86rem;">Downloading original image from Supabase Storage…</div>`
+      }
+    </div>
+
+    <div style="margin-top: 10px; display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:10px;">
+      <div style="font-size:0.78rem; color:#CBD5E1;">
+        <span class="badge ${img.qaStatus === 'Internally Approved' ? 'badge-pass' : (isImageRejectedOrHeld(img) ? 'badge-danger' : 'badge-warn')}">${esc(img.qaStatus || 'Awaiting QA')}</span>
+        <span class="mono" style="margin-left:8px;">${esc(img.tf || '?')}_${esc(img.imageType || 'Untagged')}${img.bokehStrength ? '_' + esc(img.bokehStrength) : ''}</span>
+        • ${esc(img.exif?.make || '')} ${esc(img.exif?.model || '')}
+        ${img.exif?.aperture ? `• ${esc(img.exif.aperture)}` : ''}
+        ${img.exif?.exposureTime ? `• ${esc(img.exif.exposureTime)}` : ''}
+        ${img.exif?.iso ? `• ISO ${esc(img.exif.iso)}` : ''}
+        ${img.sha256 ? `• SHA ${esc(img.sha256.slice(0, 10))}` : ''}
+      </div>
+
+      <div class="row-gap">
+        <button id="btn-lb-download" class="btn btn-secondary btn-sm" type="button">Download Raw .JPG</button>
+        <button id="btn-lb-loupe" class="btn btn-secondary btn-sm" type="button">Open in Split Loupe</button>
+        ${isAdmin ? `
+          <button id="btn-lb-approve" class="btn btn-pass btn-sm" type="button">Approve QA</button>
+          <button id="btn-lb-hold" class="btn btn-warn btn-sm" type="button">Hold</button>
+          <button id="btn-lb-reshoot" class="btn btn-danger btn-sm" type="button">Request Reshoot</button>
+        ` : ''}
+      </div>
+    </div>
+
+    ${img.aiAnalysis ? `
+      <div class="ai-card-dark">
+        <strong>Gemini AI (${esc(img.aiAnalysis.model || 'gemini-2.5-flash')}, ${Math.round((Number(img.aiAnalysis.confidence) || 0.75) * 100)}%):</strong>
+        ${esc(img.aiAnalysis.rationale || '')}
+      </div>
+    ` : ''}
+  `;
+
+  document.getElementById('btn-close-modal')?.addEventListener('click', closeModal);
+  const setZoom = (scale) => {
+    const imgEl = document.getElementById('lb-img');
+    if (imgEl) imgEl.style.transform = `scale(${scale})`;
+  };
+  document.getElementById('btn-lb-zoom-fit')?.addEventListener('click', () => setZoom(1));
+  document.getElementById('btn-lb-zoom-100')?.addEventListener('click', () => setZoom(1.5));
+  document.getElementById('btn-lb-zoom-200')?.addEventListener('click', () => setZoom(2.5));
+
+  document.getElementById('btn-lb-loupe')?.addEventListener('click', () => {
+    closeModal();
+    state.tab = 'sets';
+    state.activeSetId = set ? set.setId : img.setId;
+    state.reviewPane.expanded = true;
+    state.reviewPane.rightId = img.id;
+    document.querySelectorAll('.nav-item').forEach((n) => n.classList.toggle('active', n.dataset.tab === 'sets'));
+    render();
+  });
+
+  document.getElementById('btn-lb-download')?.addEventListener('click', async () => {
+    const rawBuf = await ensureLocalOriginalBuffer(img);
+    if (rawBuf) {
+      triggerDownload(rawBuf, img.deliveryFileName || img.originalFileName || `${img.id}.jpg`, 'image/jpeg');
+    } else {
+      showToast('Original binary unavailable.', 'warn');
+    }
+  });
+
+  document.getElementById('btn-lb-approve')?.addEventListener('click', async () => {
+    await applyAdminQaAction(set, img, 'Internally Approved');
+    closeModal();
+    showToast('Approved for QA & synced.', 'pass');
+    render();
+  });
+  document.getElementById('btn-lb-hold')?.addEventListener('click', async () => {
+    await applyAdminQaAction(set, img, 'Hold - Review');
+    closeModal();
+    showToast('Marked Hold - Review & synced.', 'warn');
+    render();
+  });
+  document.getElementById('btn-lb-reshoot')?.addEventListener('click', async () => {
+    const reason = prompt('Reshoot reason for collector:') || 'Reshoot requested by Admin';
+    await applyAdminQaAction(set, img, 'Needs Reshoot', reason);
+    closeModal();
+    showToast('Reshoot requested & synced.', 'warn');
+    render();
+  });
+
+  // Load full-resolution untouched image in background cleanly
+  const fullBuf = await ensureLocalOriginalBuffer(img);
+  if (fullBuf && !modalBackdrop.classList.contains('hidden')) {
+    const objUrl = URL.createObjectURL(new Blob([fullBuf], { type: 'image/jpeg' }));
+    state.lightboxObjectUrls.push(objUrl);
+    const stage = document.getElementById('lb-stage');
+    if (stage) {
+      stage.innerHTML = `<img id="lb-img" src="${objUrl}" alt="${esc(img.originalFileName)}">`;
+    }
+  } else if (!cachedThumb && !modalBackdrop.classList.contains('hidden')) {
+    const stage = document.getElementById('lb-stage');
+    if (stage) {
+      stage.innerHTML = `<div style="color:#FCA5A5; font-size:0.86rem;">Image binary not found in Supabase Storage or local cache.</div>`;
+    }
+  }
+}
+
+function openAdminLoginModal() {
+  openModal(`
+    <div class="section-header">
+      <div class="row-gap">
+        <aces-logo size="42" animate="none" wordmark="hide" label="ACES Intelligence"></aces-logo>
+        <div>
+          <h2 class="section-title">Admin QA Sign-In</h2>
+          <p class="section-subtitle">Inspect uploaded collector phone photos, review consent PNGs &amp; export client packages</p>
+        </div>
+      </div>
+      <button id="btn-close-modal" class="btn btn-ghost btn-sm" type="button">Close</button>
+    </div>
+
+    <div id="admin-login-err" hidden style="margin-bottom:10px; padding:9px 12px; border-radius:9px; background:var(--danger-soft); color:var(--danger); font-size:0.82rem; font-weight:600;"></div>
+
+    <form id="form-admin-login" class="stack-md">
+      <div>
+        <label class="field-label" for="inp-admin-email">Admin Email</label>
+        <input id="inp-admin-email" class="input" type="email" autocomplete="username" required placeholder="admin@acesintelligence.xyz" value="admin@acesintelligence.xyz">
+      </div>
+      <div>
+        <label class="field-label" for="inp-admin-password">Password</label>
+        <input id="inp-admin-password" class="input" type="password" autocomplete="current-password" required placeholder="Enter admin password">
+      </div>
+      <div class="row-gap" style="justify-content:flex-end;">
+        <button id="btn-cancel-admin-login" class="btn btn-secondary" type="button">Cancel</button>
+        <button id="btn-submit-admin-login" class="btn btn-primary" type="submit">Sign In as Admin</button>
+      </div>
+    </form>
+  `);
+
+  document.getElementById('btn-close-modal')?.addEventListener('click', closeModal);
+  document.getElementById('btn-cancel-admin-login')?.addEventListener('click', closeModal);
+
+  document.getElementById('form-admin-login')?.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const errBox = document.getElementById('admin-login-err');
+    const submitBtn = document.getElementById('btn-submit-admin-login');
+    const email = document.getElementById('inp-admin-email').value.trim();
+    const password = document.getElementById('inp-admin-password').value;
+
+    if (errBox) errBox.hidden = true;
+    if (submitBtn) {
+      submitBtn.disabled = true;
+      submitBtn.textContent = 'Signing In…';
+    }
+
+    const res = await loginAdmin(email, password);
+    if (!res.ok) {
+      if (submitBtn) {
+        submitBtn.disabled = false;
+        submitBtn.textContent = 'Sign In as Admin';
+      }
+      if (errBox) {
+        errBox.textContent = res.error || 'Invalid credentials.';
+        errBox.hidden = false;
+      }
+      return;
+    }
+
+    state.adminAuth = { authenticated: true, role: 'admin', email: res.email, mode: res.mode };
+    updateAdminHeaderUi();
+    if (!state.meta?.activeReviewerId || state.meta.activeReviewerId === 'Reviewer-1') {
+      await db.setMetaKey('activeReviewerId', `Admin (${res.email})`);
+      await refreshData();
+    }
+    closeModal();
+    showToast(`Signed in as Admin (${res.email}). Syncing cloud uploads…`, 'pass');
+    await pullFromSupabaseAndHydrate({ silent: true });
+    setActiveTab('dashboard');
+  });
+}
+
+function openAdminAccountModal() {
+  openModal(`
+    <div class="section-header">
+      <div>
+        <h2 class="section-title">Admin Session Active</h2>
+        <p class="section-subtitle">Signed in as <strong class="mono">${esc(state.adminAuth?.email || 'admin@acesintelligence.xyz')}</strong> (${esc(state.adminAuth?.mode || 'server')})</p>
+      </div>
+      <button id="btn-close-modal" class="btn btn-ghost btn-sm" type="button">Close</button>
+    </div>
+
+    <div class="stack-sm">
+      <div style="padding:11px 12px; border-radius:10px; background:var(--pass-soft); color:var(--pass); font-size:0.82rem; font-weight:600;">
+        Full access unlocked: Admin Cloud Image Gallery, QA Sign-Off, Coordinator Ranges, Client Exports &amp; Supabase Sync.
+      </div>
+      <div class="row-gap" style="justify-content:flex-end; margin-top:8px;">
+        <button id="btn-admin-pull-now" class="btn btn-secondary" type="button">Pull Cloud Uploads Now</button>
+        <button id="btn-admin-logout" class="btn btn-danger" type="button">Sign Out</button>
+      </div>
+    </div>
+  `);
+
+  document.getElementById('btn-close-modal')?.addEventListener('click', closeModal);
+  document.getElementById('btn-admin-pull-now')?.addEventListener('click', async () => {
+    closeModal();
+    await pullFromSupabaseAndHydrate({ silent: false });
+  });
+  document.getElementById('btn-admin-logout')?.addEventListener('click', async () => {
+    state.adminAuth = await logoutAdmin();
+    updateAdminHeaderUi();
+    closeModal();
+    showToast('Signed out to Collector Mode.', 'info');
+    render();
+  });
 }
 
 async function runGeminiCheckOnImage(set, img, { silent = false } = {}) {
@@ -570,13 +1174,16 @@ async function runGeminiCheckBatch(items, { label = 'Batch' } = {}) {
 }
 
 /* ============================================================================
- * VIEW 0: OPERATIONS & QA DASHBOARD
+ * VIEW 0: OPERATIONS & QA DASHBOARD (ADMIN GALLERY + COLLECTOR HUB)
  * ========================================================================== */
 function renderDashboardView() {
+  const isAdmin = Boolean(state.adminAuth?.authenticated);
   const campaign = state.meta?.campaign || {};
   const supaCfg = state.meta?.supabaseConfig || {};
   const supaConfigured = Boolean(supaCfg.url && supaCfg.anonKey);
-  const pendingIds = state.meta?.pendingQaUploadSessionIds || [];
+  const pendingSessions = state.meta?.pendingQaUploadSessionIds || [];
+  const pendingSets = state.meta?.pendingQaUploadSetIds || [];
+  const totalQueuedCount = pendingSessions.length + pendingSets.length;
   const sessions = state.meta?.sessionHistory || [];
 
   const metrics = computeQuotaMetrics({
@@ -599,7 +1206,7 @@ function renderDashboardView() {
   const secondReviewItems = activeImages.filter((i) => !getSecondReviewState(i).resolved);
   const reshootOrHoldItems = activeImages.filter((i) => isImageRejectedOrHeld(i));
   const uncheckedJpgItems = activeImages
-    .filter((i) => !i.aiAnalysis && (i.exif?.format === 'JPEG' || i.storagePath))
+    .filter((i) => !i.aiAnalysis && (i.exif?.format === 'JPEG' || supaConfigured))
     .map((img) => ({ set: setMap.get(img.setId), img }));
 
   const filterKey = state.qaQueueFilter || 'awaiting';
@@ -607,6 +1214,9 @@ function renderDashboardView() {
   if (filterKey === 'ai-flagged') queueItems = aiFlaggedItems;
   else if (filterKey === 'second') queueItems = secondReviewItems;
   else if (filterKey === 'reshoot') queueItems = reshootOrHoldItems;
+
+  const gallerySetFilter = state.adminGallerySetFilter || 'all';
+  const galleryImages = activeImages.filter((img) => gallerySetFilter === 'all' || img.setId === gallerySetFilter);
 
   const topShortfalls = [...metrics.bucketRows]
     .sort((a, b) => b.remaining - a.remaining)
@@ -622,13 +1232,85 @@ function renderDashboardView() {
   viewRoot.innerHTML = `
     ${renderSessionHeroOrActiveBarHtml()}
 
-    ${pendingIds.length > 0 ? `
+    ${!isAdmin ? `
+      <section class="card" style="background: #F8FAFF; border-color: #BFDBFE; margin-bottom: 14px;">
+        <div class="row-between">
+          <div>
+            <h2 class="section-title" style="font-size:0.96rem;">Collector Guided Workflow Active (7 Steps)</h2>
+            <p class="section-subtitle">Tap <strong>Start Set</strong> to reserve a Set ID, take 1 sharp reference + 4–7 variations, fix flags, and confirm upload. Admin reviewer? Sign in to inspect uploaded phone photos.</p>
+          </div>
+          <div class="row-gap">
+            <button id="btn-dash-collector-start-set" class="btn btn-primary btn-sm" type="button">1. Start a Set</button>
+            <button id="btn-dash-admin-login" class="btn btn-secondary btn-sm" type="button">Admin Login</button>
+          </div>
+        </div>
+      </section>
+    ` : ''}
+
+    ${totalQueuedCount > 0 ? `
       <section class="preflight-banner" style="background: #FEF3C7; border-color: #F59E0B; color: #92400E;">
         <div class="preflight-body">
-          <strong>Pending QA Upload Queue (${pendingIds.length} session${pendingIds.length === 1 ? '' : 's'}):</strong>
-          Queued locally so raw originals and consent PNGs are never lost. Upload automatically resumes when online.
+          <strong>Queued for upload (${pendingSets.length} Set(s), ${pendingSessions.length} session(s)):</strong>
+          Originals remain safely in IndexedDB and auto-upload when connectivity is restored.
         </div>
         <button id="btn-dash-retry-qa" class="btn btn-warn btn-sm" type="button">Retry Upload Now</button>
+      </section>
+    ` : ''}
+
+    ${isAdmin ? `
+      <section class="card" aria-label="Admin Cloud Image Gallery">
+        <div class="section-header">
+          <div>
+            <h2 class="section-title">Admin Cloud Image Gallery (${galleryImages.length} Uploaded Photo(s))</h2>
+            <p class="section-subtitle">Signed in as <strong class="mono">${esc(state.adminAuth.email)}</strong> • Tap any photo for full resolution, EXIF &amp; QA actions</p>
+          </div>
+          <div class="row-gap">
+            <select id="sel-admin-gallery-set" class="select select-sm" style="width:auto; min-width:150px;">
+              <option value="all" ${gallerySetFilter === 'all' ? 'selected' : ''}>All Sets (${state.sets.length})</option>
+              ${state.sets.map((s) => `<option value="${esc(s.setId)}" ${gallerySetFilter === s.setId ? 'selected' : ''}>${esc(computeSetFolderName(s))}</option>`).join('')}
+            </select>
+            <button id="btn-admin-refresh-cloud" class="btn btn-primary btn-sm" type="button" ${supaConfigured ? '' : 'disabled'}>Refresh Cloud Uploads</button>
+            <button id="btn-admin-push-qa" class="btn btn-secondary btn-sm" type="button" ${supaConfigured ? '' : 'disabled'}>Push QA Decisions</button>
+          </div>
+        </div>
+
+        ${galleryImages.length === 0 ? `
+          <div class="empty-state" style="padding:20px 12px;">
+            <p style="margin:0; font-weight:600;">No uploaded phone images found yet</p>
+            <p style="margin:4px 0 0; font-size:0.8rem;">Click <strong>Refresh Cloud Uploads</strong> to pull remote sets and photos from Supabase.</p>
+          </div>
+        ` : `
+          <div class="admin-gallery-grid">
+            ${galleryImages.map((img) => {
+              const set = setMap.get(img.setId);
+              const folder = set ? computeSetFolderName(set) : img.setId;
+              const thumb = state.thumbnails.get(img.id);
+              const dispName = img.deliveryFileName || img.originalFileName || img.id;
+              return `
+                <article class="admin-photo-tile">
+                  <button type="button" class="admin-photo-preview-btn" data-cloud-thumb-slot="${esc(img.id)}" data-admin-lightbox="${esc(img.id)}" data-admin-set-id="${esc(img.setId)}">
+                    ${thumb
+                      ? `<img src="${thumb}" alt="${esc(dispName)}">`
+                      : `<span>Loading Cloud Preview…</span>`
+                    }
+                  </button>
+                  <div class="mono" style="font-size:0.75rem; font-weight:700; word-break:break-all;">${esc(folder)} / ${esc(dispName)}</div>
+                  <div class="row-gap" style="gap:4px;">
+                    <span class="badge ${img.qaStatus === 'Internally Approved' ? 'badge-pass' : (isImageRejectedOrHeld(img) ? 'badge-danger' : 'badge-warn')}">${esc(img.qaStatus || 'Awaiting QA')}</span>
+                    <span class="badge badge-info">${esc(img.tf || '?')}_${esc(img.imageType || 'Untagged')}</span>
+                    ${img.exif?.status === 'OK' ? '<span class="badge badge-pass">EXIF OK</span>' : ''}
+                  </div>
+                  <div class="row-gap" style="gap:5px; margin-top:auto;">
+                    <button class="btn btn-secondary btn-sm" type="button" data-admin-lightbox="${esc(img.id)}" data-admin-set-id="${esc(img.setId)}">Preview</button>
+                    <button class="btn btn-pass btn-sm" type="button" data-admin-approve="${esc(img.id)}">Approve</button>
+                    <button class="btn btn-danger btn-sm" type="button" data-admin-reshoot="${esc(img.id)}">Reshoot</button>
+                    <button class="btn btn-primary btn-sm" type="button" data-dash-open-loupe="${esc(img.setId)}" data-dash-img-id="${esc(img.id)}">Loupe</button>
+                  </div>
+                </article>
+              `;
+            }).join('')}
+          </div>
+        `}
       </section>
     ` : ''}
 
@@ -695,7 +1377,7 @@ function renderDashboardView() {
       <div class="section-header">
         <div>
           <h2 class="section-title">QA Review Queue (${queueItems.length})</h2>
-          <p class="section-subtitle">Auto-uploaded session photos awaiting human QA or flagged by Gemini Vision</p>
+          <p class="section-subtitle">Uploaded Set photos awaiting human QA or flagged by Gemini Vision</p>
         </div>
         <div class="row-gap">
           <button id="btn-dash-ai-batch" class="btn btn-primary btn-sm" type="button" ${uncheckedJpgItems.length === 0 || state.aiBusy ? 'disabled' : ''}>
@@ -718,7 +1400,7 @@ function renderDashboardView() {
       ${queueItems.length === 0 ? `
         <div class="empty-state" style="padding: 20px 12px;">
           <p style="margin:0; font-weight:600;">No photos in this QA queue</p>
-          <p style="margin:4px 0 0; font-size:0.8rem;">Start a session to capture photos, or click <strong>Pull Cloud QA</strong> to load remote submissions.</p>
+          <p style="margin:4px 0 0; font-size:0.8rem;">Start a Set to capture photos, or click <strong>Pull Cloud QA</strong> to load remote submissions.</p>
         </div>
       ` : `
         <div class="qa-queue-list">
@@ -730,21 +1412,23 @@ function renderDashboardView() {
             return `
               <div class="qa-queue-row">
                 <div class="qa-queue-row-main">
-                  ${thumb
-                    ? `<img class="qa-queue-thumb" src="${thumb}" alt="${esc(img.originalFileName)}">`
-                    : `<div class="qa-queue-thumb">${img.storagePath ? 'CLOUD' : esc(img.exif?.format || 'JPG')}</div>`
-                  }
+                  <div class="qa-queue-thumb" data-cloud-thumb-slot="${esc(img.id)}" data-admin-lightbox="${esc(img.id)}" data-admin-set-id="${esc(img.setId)}" style="cursor:pointer;">
+                    ${thumb
+                      ? `<img class="qa-queue-thumb" src="${thumb}" alt="${esc(img.originalFileName)}">`
+                      : (supaConfigured ? 'CLOUD' : esc(img.exif?.format || 'JPG'))
+                    }
+                  </div>
                   <div style="min-width:0;">
-                    <div class="mono" style="font-weight:700; font-size:0.84rem; word-break:break-all;">${esc(folder)} / ${esc(img.originalFileName)}</div>
+                    <div class="mono" style="font-weight:700; font-size:0.84rem; word-break:break-all;">${esc(folder)} / ${esc(img.deliveryFileName || img.originalFileName)}</div>
                     <div class="row-gap" style="margin-top:4px;">
                       <span class="badge badge-info">${esc(img.tf || '?')}_${esc(img.imageType || 'Untagged')}</span>
                       <span class="badge ${img.qaStatus === 'Internally Approved' ? 'badge-pass' : (isImageRejectedOrHeld(img) ? 'badge-danger' : 'badge-warn')}">${esc(img.qaStatus || 'Awaiting QA')}</span>
                       ${ai ? `<span class="badge ${ai.needsManualReview ? 'badge-warn' : 'badge-ai'}">AI ${Math.round((Number(ai.confidence) || 0.75) * 100)}%${ai.needsManualReview ? ' · Flag' : ''}</span>` : ''}
-                      ${img.storagePath ? '<span class="badge badge-pass">In Storage</span>' : ''}
                     </div>
                   </div>
                 </div>
                 <div class="row-gap">
+                  <button class="btn btn-secondary btn-sm" type="button" data-admin-lightbox="${esc(img.id)}" data-admin-set-id="${esc(img.setId)}">Preview</button>
                   <button class="btn btn-primary btn-sm" type="button" data-dash-open-loupe="${esc(img.setId)}" data-dash-img-id="${esc(img.id)}">Open in Split Loupe</button>
                 </div>
               </div>
@@ -765,7 +1449,7 @@ function renderDashboardView() {
       ${sessions.length === 0 ? `
         <div class="empty-state" style="padding: 18px 12px;">
           <p style="margin:0; font-weight:600;">No closed sessions yet</p>
-          <p style="margin:4px 0 0; font-size:0.8rem;">Tap <strong>Start Collection Session</strong> above to log your first session.</p>
+          <p style="margin:4px 0 0; font-size:0.8rem;">Tap <strong>Start Collection Session</strong> or <strong>1. Start a Set</strong> above.</p>
         </div>
       ` : `
         <div class="stack-sm">
@@ -795,7 +1479,7 @@ function renderDashboardView() {
       <div class="section-header">
         <div>
           <h2 class="section-title">Top Shortfall Buckets</h2>
-          <p class="section-subtitle">Prioritize these categories in your next collection session</p>
+          <p class="section-subtitle">Prioritize these categories in your next collection Set</p>
         </div>
       </div>
 
@@ -812,7 +1496,7 @@ function renderDashboardView() {
                   <strong style="font-size:0.86rem;">${esc(b.label)}</strong>
                   <div style="font-size:0.76rem; color:var(--ink-secondary);">${count.toLocaleString()} / ${target.toLocaleString()} (${remaining.toLocaleString()} left)</div>
                 </div>
-                <button class="btn btn-secondary btn-sm" type="button" data-dash-start-bucket="${esc(b.code)}">Start Session</button>
+                <button class="btn btn-secondary btn-sm" type="button" data-dash-start-bucket="${esc(b.code)}">Start Set</button>
               </div>
               <div class="progress-track"><div class="progress-fill" style="width:${Math.max(1, pct)}%"></div></div>
             </div>
@@ -824,6 +1508,9 @@ function renderDashboardView() {
 
   document.getElementById('btn-hero-start-session')?.addEventListener('click', openStartSessionModal);
   document.getElementById('btn-hero-guide')?.addEventListener('click', () => openShootingGuideModal());
+  document.getElementById('btn-dash-collector-start-set')?.addEventListener('click', () => setActiveTab('new-set'));
+  document.getElementById('btn-dash-admin-login')?.addEventListener('click', openAdminLoginModal);
+
   document.getElementById('btn-active-guide')?.addEventListener('click', () => {
     const act = state.meta?.activeSession;
     openShootingGuideModal({
@@ -845,21 +1532,37 @@ function renderDashboardView() {
 
   document.getElementById('btn-dash-retry-qa')?.addEventListener('click', () => retryPendingQaUploads({ silent: false }));
   document.getElementById('btn-dash-open-quotas')?.addEventListener('click', () => setActiveTab('quotas'));
+  document.getElementById('btn-dash-sync-pull')?.addEventListener('click', () => pullFromSupabaseAndHydrate({ silent: false }));
+  document.getElementById('btn-admin-refresh-cloud')?.addEventListener('click', () => pullFromSupabaseAndHydrate({ silent: false }));
 
-  document.getElementById('btn-dash-sync-pull')?.addEventListener('click', async () => {
+  document.getElementById('sel-admin-gallery-set')?.addEventListener('change', (e) => {
+    state.adminGallerySetFilter = e.target.value;
+    renderDashboardView();
+  });
+
+  document.getElementById('btn-admin-push-qa')?.addEventListener('click', async () => {
     const c = state.meta?.supabaseConfig || {};
     try {
-      const pulled = await pullWorkspaceFromSupabase({
+      const res = await pushWorkspaceToSupabase({
         url: c.url,
         anonKey: c.anonKey,
-        workspaceId: c.workspaceId || 'default'
+        workspaceId: c.workspaceId || 'default',
+        campaign: state.meta?.campaign,
+        governance: state.meta?.governance,
+        meta: state.meta,
+        devices: state.devices,
+        allocations: state.allocations,
+        sets: state.sets,
+        images: state.images,
+        consents: state.consents,
+        deliveryRevisions: state.deliveryRevisions,
+        conflicts: state.conflicts,
+        sessionHistory: state.meta?.sessionHistory || [],
+        uploadOriginals: false
       });
-      await db.applySupabasePull(pulled);
-      await refreshData();
-      showToast(`Pulled ${pulled.sets.length} Set(s) & ${pulled.images.length} photo(s) from Supabase.`, 'pass');
-      renderDashboardView();
+      showToast(`Pushed QA decisions (${res.pushedSets} Sets, ${res.pushedImages} images).`, 'pass');
     } catch (err) {
-      showToast(err.message, 'danger', 4500);
+      showToast(err.message, 'danger');
     }
   });
 
@@ -871,6 +1574,37 @@ function renderDashboardView() {
   viewRoot.querySelectorAll('[data-dash-qa-filter]').forEach((btn) => {
     btn.addEventListener('click', () => {
       state.qaQueueFilter = btn.dataset.dashQaFilter;
+      renderDashboardView();
+    });
+  });
+
+  viewRoot.querySelectorAll('[data-admin-lightbox]').forEach((el) => {
+    el.addEventListener('click', () => {
+      const img = state.images.find((x) => x.id === el.dataset.adminLightbox);
+      const set = setMap.get(el.dataset.adminSetId || img?.setId);
+      if (img) openFullImagePreviewModal(set, img);
+    });
+  });
+
+  viewRoot.querySelectorAll('[data-admin-approve]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const img = state.images.find((x) => x.id === btn.dataset.adminApprove);
+      const set = setMap.get(img?.setId);
+      if (!img) return;
+      await applyAdminQaAction(set, img, 'Internally Approved');
+      showToast('Approved for QA & synced.', 'pass');
+      renderDashboardView();
+    });
+  });
+
+  viewRoot.querySelectorAll('[data-admin-reshoot]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const img = state.images.find((x) => x.id === btn.dataset.adminReshoot);
+      const set = setMap.get(img?.setId);
+      if (!img) return;
+      const reason = prompt('Reshoot reason for collector:') || 'Reshoot requested by Admin';
+      await applyAdminQaAction(set, img, 'Needs Reshoot', reason);
+      showToast('Reshoot requested & synced.', 'warn');
       renderDashboardView();
     });
   });
@@ -899,8 +1633,16 @@ function renderDashboardView() {
   });
 
   viewRoot.querySelectorAll('[data-dash-start-bucket]').forEach((btn) => {
-    btn.addEventListener('click', () => openStartSessionModal({ bucketCode: btn.dataset.dashStartBucket }));
+    btn.addEventListener('click', () => {
+      const code = btn.dataset.dashStartBucket;
+      const b = BUCKET_MAP[code];
+      state.newSetDraft.collectionBucket = code;
+      state.newSetDraft.subjectCategory = b ? b.defaultClientSubject : '';
+      setActiveTab('new-set');
+    });
   });
+
+  hydrateMissingRemoteThumbnails(activeImages);
 }
 
 /* ============================================================================
@@ -1186,7 +1928,8 @@ async function renderSetWorkspace(setId) {
   const setConsents = state.consents.filter(
     (c) => c.setId === setId || (Array.isArray(c.setIds) && c.setIds.includes(setId))
   );
-  const validation = validateSet(set, setImages, setConsents);
+  const workflow = computeCollectorWorkflowState(set, setImages, setConsents);
+  const validation = workflow.validation;
   const counts = validation.summaryCounts;
   const pct = Math.min(100, Math.round((counts.eligibleCount / TARGET_SET_IMAGES) * 100));
   const bucket = BUCKET_MAP[set.collectionBucket];
@@ -1217,7 +1960,7 @@ async function renderSetWorkspace(setId) {
     const rawMap = await db.getRawFilesMap([leftItem.imageId, rightItem.imageId]);
     const getUrl = async (it) => {
       let buf = rawMap.get(it.imageId);
-      if (!buf && it.image?.storagePath) {
+      if (!buf) {
         buf = await ensureLocalOriginalBuffer(it.image);
       }
       if (buf && (it.image?.exif?.format === 'JPEG' || !it.image?.exif?.format)) {
@@ -1233,6 +1976,23 @@ async function renderSetWorkspace(setId) {
 
   // Re-verify activeSetId hasn't changed during await
   if (state.activeSetId !== setId) return;
+
+  const isSubmitting = state.submittingSetId === set.setId;
+  const subStatus = workflow.submissionStatus;
+  let statusBadgeClass = workflow.readyToSubmit ? 'badge-pass' : 'badge-warn';
+  let statusBadgeLabel = `Step ${workflow.currentStep}/7 • ${workflow.readyToSubmit ? 'Ready to Submit' : 'In Progress'}`;
+  if (subStatus === 'Submitted for QA') {
+    statusBadgeClass = 'badge-pass';
+    statusBadgeLabel = 'Submitted for QA';
+  } else if (subStatus === 'Queued for upload') {
+    statusBadgeClass = 'badge-warn';
+    statusBadgeLabel = 'Queued for upload';
+  } else if (set.isDraft) {
+    statusBadgeClass = 'badge-info';
+    statusBadgeLabel = 'Draft (Needs Set ID Range)';
+  }
+
+  const sharpRefItem = activeItems.find((it) => it.imageType === 'Sharp' && it.deliveryJpeg) || null;
 
   viewRoot.innerHTML = `
     <div class="card">
@@ -1260,16 +2020,36 @@ async function renderSetWorkspace(setId) {
             </div>
             ${set.notes ? `<p class="section-subtitle">${esc(set.notes)}</p>` : ''}
           </div>
-          <span class="badge ${set.isDraft ? 'badge-info' : (validation.ready ? 'badge-pass' : 'badge-warn')}">
-            ${set.isDraft ? 'Draft (Needs Set ID Range)' : (validation.ready ? 'Set Ready' : 'Needs Review')}
-          </span>
+          <span class="badge ${statusBadgeClass}">${esc(statusBadgeLabel)}</span>
         </div>
+
+        ${subStatus === 'Submitted for QA' ? `
+          <div style="margin-top:10px; padding:10px 12px; border-radius:10px; background:var(--pass-soft); color:var(--pass); font-size:0.82rem; font-weight:600;">
+            <strong>Submitted for QA:</strong> Set folder <span class="mono">${esc(validation.folderName)}</span> (${activeItems.length} photo(s)) uploaded &amp; confirmed in Supabase${set.submittedForQaAt ? ` at ${esc(formatShortDate(set.submittedForQaAt))}` : ''}.
+          </div>
+        ` : ''}
+
+        ${subStatus === 'Queued for upload' ? `
+          <div class="row-between" style="margin-top:10px; padding:10px 12px; border-radius:10px; background:var(--warn-soft); color:#92400E; font-size:0.82rem; font-weight:600;">
+            <span><strong>Queued for upload:</strong> Original bytes stay safely in IndexedDB and will auto-upload when back online.${set.lastUploadError ? ` (${esc(set.lastUploadError)})` : ''}</span>
+            <button id="btn-retry-set-upload" class="btn btn-warn btn-sm" type="button" ${isSubmitting ? 'disabled' : ''}>${isSubmitting ? 'Uploading…' : 'Retry Upload Now'}</button>
+          </div>
+        ` : ''}
 
         ${set.collectionBucket === 'Architecture' && !isValidClientSubject(set.subjectCategory) ? `
           <div style="margin-top:10px; padding:10px 12px; border-radius:10px; background:var(--warn-soft); color:#92400E; font-size:0.82rem;">
             <strong>Architecture Bucket:</strong> Pick the applicable client Subject in <strong>Edit Set</strong> or per-image (skyline → <strong>Distant</strong>, stone/glass detail → <strong>DetailObject</strong>, signage → <strong>Text</strong>). Never use "Architecture" as a folder code.
           </div>
         ` : ''}
+
+        <div class="workflow-stepper" aria-label="7-Step Collector Workflow">
+          ${workflow.stepStatuses.map((st) => `
+            <div class="stepper-pill ${st.status === 'done' ? 'is-done' : (st.status === 'warn' ? 'is-warn' : (st.status === 'active' ? 'is-active' : ''))}">
+              <div class="stepper-head"><span class="stepper-num">${st.status === 'done' ? '✓' : st.step}</span><span>${esc(st.title)}</span></div>
+              <div class="stepper-detail">${esc(st.detail)}</div>
+            </div>
+          `).join('')}
+        </div>
 
         <div style="margin-top: 10px;">
           <div class="row-between" style="font-size: 0.8rem; color: var(--ink-secondary); margin-bottom: 5px;">
@@ -1281,6 +2061,15 @@ async function renderSetWorkspace(setId) {
           </div>
         </div>
       </div>
+
+      ${!workflow.hasMinimumCount ? `
+        <div style="margin-top: 12px; padding: 11px 12px; border-radius: 11px; background: var(--accent-soft); border: 1px solid #BFDBFE; font-size: 0.8rem; color: #1E3A8A;">
+          <strong>Steps 2–3 Camera Capture Checklist:</strong><br>
+          1) <strong>Step 2 (Sharp Reference):</strong> Shoot 1 crisp clear photo with native Camera (${workflow.hasSharpReference ? '✓ Verified' : 'Needed'}).<br>
+          2) <strong>Step 3 (Blur Variations):</strong> Shoot natural blur variations on the same subject/scene (aim 8 total, min 5; currently ${counts.eligibleCount}).
+          ${validation.consentRequired && !validation.hasConsent ? '<br>3) <strong>Consent Required:</strong> People or pets appear — tap <strong>Consent</strong> above before submitting.' : ''}
+        </div>
+      ` : ''}
 
       <div class="checklist" style="margin-top: 12px;">
         ${validation.checks.map((chk) => `
@@ -1297,9 +2086,9 @@ async function renderSetWorkspace(setId) {
 
     <div class="card" style="margin-top: 14px;">
       <div id="import-dropzone" class="import-box">
-        <div style="font-weight: 700; font-size: 0.94rem;">Import Raw Photos from Native Camera Roll or Files</div>
+        <div style="font-weight: 700; font-size: 0.94rem;">Step 4: Import Raw Photos &amp; Run Automated Checks</div>
         <div style="font-size: 0.79rem; color: var(--ink-muted); margin-top: 3px;">
-          Zero recompression &amp; zero pixel edits. Tap <strong>Options → Format: Current / All Photos Data</strong> in iOS Photo Library.
+          Checks file format, EXIF, duplicates, count &amp; sharp reference; AI suggests client subject, ImageType, Bokeh Weak/Strong &amp; T/F. Tap <strong>Options → Format: Current / All Photos Data</strong> on iOS.
         </div>
         <div class="import-btn-row">
           <button id="btn-import-photos" class="btn btn-primary" type="button">Import from Photos</button>
@@ -1309,6 +2098,92 @@ async function renderSetWorkspace(setId) {
         <input id="input-import-files" type="file" multiple class="sr-only">
       </div>
     </div>
+
+    ${workflow.flaggedItems.length > 0 ? `
+      <section class="card flagged-panel" aria-label="Step 5 Flagged Photos">
+        <div class="section-header" style="margin-bottom: 8px;">
+          <div>
+            <h3 class="section-title">Step 5: Fix Flagged Photos (${workflow.flaggedItems.length})</h3>
+            <p class="section-subtitle">Intentionally blurred photos can pass. AI uncertainty goes to a QA reviewer and does not automatically trigger a reshoot.</p>
+          </div>
+          <span class="badge ${workflow.blockingFlags.length > 0 ? 'badge-danger' : 'badge-ai'}">
+            ${workflow.blockingFlags.length > 0 ? `${workflow.blockingFlags.length} Blocker(s)` : 'Ready for QA Escalation'}
+          </span>
+        </div>
+
+        <div class="stack-sm">
+          ${workflow.flaggedItems.map((f) => {
+            const it = f.item;
+            const img = it.image;
+            const thumb = state.thumbnails.get(img.id);
+            return `
+              <div class="flagged-item-card ${f.blocksSubmission ? 'is-blocker' : ''}">
+                <div class="qa-queue-row-main">
+                  <div class="qa-queue-thumb" data-cloud-thumb-slot="${esc(img.id)}" data-open-lightbox="${esc(img.id)}" style="cursor:pointer;">
+                    ${thumb ? `<img class="qa-queue-thumb" src="${thumb}" alt="${esc(it.fileName)}">` : esc(img.exif?.format || 'JPG')}
+                  </div>
+                  <div style="min-width:0;">
+                    <div class="mono" style="font-weight:700; font-size:0.84rem; word-break:break-all;">${esc(it.fileName || img.originalFileName)}</div>
+                    <div style="font-size:0.77rem; color:${f.blocksSubmission ? 'var(--danger)' : '#92400E'}; margin-top:3px;">
+                      ${f.reasons.map((r) => esc(r)).join(' • ')}
+                    </div>
+                    ${f.escalatedToQa ? `<span class="badge badge-pass" style="margin-top:4px;">Sent to QA Reviewer</span>` : ''}
+                  </div>
+                </div>
+                <div class="row-gap">
+                  <button class="btn btn-secondary btn-sm" type="button" data-flag-correct="${esc(img.id)}">Correct label</button>
+                  <button class="btn btn-secondary btn-sm" type="button" data-flag-replace="${esc(img.id)}">Replace file</button>
+                  <button class="btn btn-secondary btn-sm" type="button" data-flag-retake="${esc(img.id)}">Retake photo</button>
+                  <button class="btn ${f.escalatedToQa ? 'btn-pass' : 'btn-primary'} btn-sm" type="button" data-flag-send-qa="${esc(img.id)}">
+                    ${f.escalatedToQa ? 'Sent to QA ✓' : 'Send to QA'}
+                  </button>
+                </div>
+              </div>
+            `;
+          }).join('')}
+        </div>
+      </section>
+    ` : ''}
+
+    ${activeItems.length > 0 ? `
+      <section class="card submit-preview-card" aria-label="Step 6 Confirm and Submit Set">
+        <div class="section-header" style="margin-bottom: 8px;">
+          <div>
+            <h3 class="section-title">Step 6: Confirm &amp; Submit Set (${esc(validation.folderName)})</h3>
+            <p class="section-subtitle">
+              Sharp ref: <strong>${sharpRefItem ? esc(sharpRefItem.fileName) : 'Missing'}</strong>
+              • Consent: <strong>${validation.consentRequired ? (validation.hasConsent ? `Signed (${setConsents.length})` : 'Required') : 'Not Required'}</strong>
+              • Unresolved blockers: <strong>${workflow.blockingFlags.length}</strong>
+            </p>
+          </div>
+          <div class="row-gap">
+            ${validation.consentRequired && !validation.hasConsent ? `<button id="btn-step-open-consent" class="btn btn-warn btn-sm" type="button">Collect Consent</button>` : ''}
+            <button id="btn-confirm-upload-set" class="btn ${workflow.readyToSubmit ? 'btn-pass' : 'btn-secondary'}" type="button" ${!workflow.readyToSubmit || isSubmitting ? 'disabled' : ''}>
+              ${isSubmitting ? 'Uploading Originals…' : (subStatus === 'Submitted for QA' ? 'Re-Upload Set Update' : 'Confirm & Upload Set')}
+            </button>
+          </div>
+        </div>
+
+        <div class="submit-thumb-grid">
+          ${activeItems.map((it) => {
+            const thumb = state.thumbnails.get(it.imageId);
+            const isSharp = it.imageType === 'Sharp';
+            return `
+              <div class="submit-thumb-tile ${isSharp ? 'is-sharp' : ''}">
+                <div class="submit-thumb-media" data-cloud-thumb-slot="${esc(it.imageId)}" data-open-lightbox="${esc(it.imageId)}" title="Click to preview full resolution">
+                  ${thumb ? `<img src="${thumb}" alt="${esc(it.fileName)}">` : `<span>${esc(it.image?.exif?.format || 'JPG')}</span>`}
+                </div>
+                <div class="mono" style="font-size:0.71rem; font-weight:700; word-break:break-all;">${esc(it.fileName)}</div>
+                <div class="row-gap" style="gap:4px;">
+                  <span class="badge ${it.tf === 'T' ? 'badge-pass' : 'badge-info'}" style="font-size:0.65rem; padding:2px 6px;">${esc(it.tf || '?')} • ${esc(it.imageType || 'Untagged')}${it.bokehStrength ? ' ' + esc(it.bokehStrength) : ''}</span>
+                  ${it.image?.collectorEscalatedToQa ? `<span class="badge badge-ai" style="font-size:0.65rem; padding:2px 6px;">QA Flag</span>` : ''}
+                </div>
+              </div>
+            `;
+          }).join('')}
+        </div>
+      </section>
+    ` : ''}
 
     ${activeItems.length > 0 ? renderIntegratedReviewPaneHtml(set, activeItems, sharpChoices, leftItem, rightItem, leftSrc, rightSrc, setConsents) : ''}
 
@@ -1359,6 +2234,7 @@ async function renderSetWorkspace(setId) {
   `;
 
   wireSetWorkspaceEvents(set, validation, activeItems, rightItem);
+  hydrateMissingRemoteThumbnails(setImages);
 }
 
 function renderIntegratedReviewPaneHtml(set, activeItems, sharpChoices, leftItem, rightItem, leftSrc, rightSrc, setConsents) {
@@ -1638,15 +2514,20 @@ function renderPhotoCardHtml(set, item, allActive, setConsents) {
     exifBadgeText = 'EXIF Missing';
   }
 
+  const wsId = state.meta?.supabaseConfig?.workspaceId || 'default';
+  const hasSupa = Boolean(state.meta?.supabaseConfig?.url && state.meta?.supabaseConfig?.anonKey);
+  const resolvedRemotePath = img.storagePath || (hasSupa ? buildOriginalStoragePath(wsId, img) : null);
+
   return `
     <article class="photo-card ${item.errors.length > 0 || img.needsLegacyReview ? 'has-error' : ''}" data-image-card="${esc(img.id)}">
       <div class="photo-card-grid">
-        <div class="photo-thumb-wrap">
+        <div class="photo-thumb-wrap" data-cloud-thumb-slot="${esc(img.id)}" data-open-lightbox="${esc(img.id)}" title="Tap to inspect full resolution">
           ${thumb
             ? `<img src="${thumb}" alt="${esc(item.fileName)}">`
-            : `<div class="thumb-placeholder">${esc(exif.format || 'IMAGE')}<br><span style="font-weight:400;">No Browser Preview</span></div>`
+            : `<div class="thumb-placeholder">${esc(exif.format || 'IMAGE')}<br><span style="font-weight:400;">${resolvedRemotePath ? 'Loading Cloud Preview…' : 'Tap to Preview'}</span></div>`
           }
         </div>
+        <input type="file" accept="image/jpeg,.jpg,.jpeg" class="sr-only" data-replace-file-input="${esc(img.id)}">
 
         <div style="min-width: 0;">
           <div class="row-between">
@@ -2280,6 +3161,87 @@ function wireSetWorkspaceEvents(set, _validation, activeItems, rightItem) {
       if (file) await handleHeicReplacement(set.setId, id, file);
     });
   });
+
+  viewRoot.querySelectorAll('[data-replace-file-input]').forEach((inp) => {
+    inp.addEventListener('change', async (e) => {
+      const file = e.target.files?.[0];
+      const id = inp.dataset.replaceFileInput;
+      e.target.value = '';
+      if (!file) return;
+      const targetImg = getImg(id);
+      if (!targetImg) return;
+      if (targetImg.exif?.format === 'HEIC') {
+        await handleHeicReplacement(set.setId, id, file);
+      } else {
+        await handleRejectedReplacement(set, targetImg, file);
+      }
+    });
+  });
+
+  viewRoot.querySelectorAll('[data-open-lightbox]').forEach((el) => {
+    el.addEventListener('click', () => {
+      const img = getImg(el.dataset.openLightbox);
+      if (img) openFullImagePreviewModal(set, img);
+    });
+  });
+
+  viewRoot.querySelectorAll('[data-flag-correct]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const id = btn.dataset.flagCorrect;
+      const card = viewRoot.querySelector(`[data-image-card="${CSS.escape(id)}"]`);
+      if (card) {
+        const det = card.querySelector('details');
+        if (det) det.open = true;
+        card.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        showToast('Edit label, Bokeh strength, or Client Subject directly on this photo card.', 'info');
+      }
+    });
+  });
+
+  viewRoot.querySelectorAll('[data-flag-replace]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const id = btn.dataset.flagReplace;
+      viewRoot.querySelector(`[data-replace-file-input="${CSS.escape(id)}"]`)?.click();
+    });
+  });
+
+  viewRoot.querySelectorAll('[data-flag-retake]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const img = getImg(btn.dataset.flagRetake);
+      openShootingGuideModal({
+        bucketCode: img?.overrideBucket || set.collectionBucket || 'FoodDaily',
+        lightingCode: img?.overrideLighting || set.lightingCategory || 'Daylight',
+        selectedImageType: img?.imageType || 'Sharp',
+        setFolderName: computeSetFolderName(set)
+      });
+    });
+  });
+
+  viewRoot.querySelectorAll('[data-flag-send-qa]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const img = getImg(btn.dataset.flagSendQa);
+      if (!img) return;
+      await db.updateImage({
+        ...img,
+        collectorEscalatedToQa: true,
+        qaStatus: img.qaStatus === 'Needs Reshoot' ? 'Awaiting QA' : (img.qaStatus || 'Awaiting QA'),
+        qcStatus: 'Pending',
+        revision: (Number(img.revision) || 1) + 1
+      });
+      await refreshData();
+      showToast('Photo escalated to QA reviewer (does not trigger an automatic reshoot).', 'pass');
+      renderSetWorkspace(set.setId);
+    });
+  });
+
+  document.getElementById('btn-step-open-consent')?.addEventListener('click', () => openConsentModal(set));
+
+  const handleConfirmUpload = async () => {
+    await submitSetForQa(set.setId);
+    renderSetWorkspace(set.setId);
+  };
+  document.getElementById('btn-confirm-upload-set')?.addEventListener('click', handleConfirmUpload);
+  document.getElementById('btn-retry-set-upload')?.addEventListener('click', handleConfirmUpload);
 }
 
 async function handleFileImports(set, fileList) {
@@ -2535,16 +3497,33 @@ function renderNewSetView() {
   });
 
   viewRoot.innerHTML = `
-    <div class="card stack-md">
+    <div class="card">
+      <div class="section-header" style="margin-bottom: 6px;">
+        <div>
+          <h2 class="section-title">Step 1: Start a Set</h2>
+          <p class="section-subtitle">Confirm your assigned category and phone, review capture instructions, and reserve a unique Set ID.</p>
+        </div>
+        <button id="btn-newset-guide" class="btn btn-secondary btn-sm" type="button">Before You Shoot: Photo Guide</button>
+      </div>
+      <div class="workflow-stepper">
+        ${COLLECTOR_WORKFLOW_STEPS.map((st) => `
+          <div class="stepper-pill ${st.step === 1 ? 'is-active' : ''}">
+            <div class="stepper-head"><span class="stepper-num">${st.step}</span><span>${esc(st.title)}</span></div>
+            <div class="stepper-detail">${esc(st.step === 1 ? `${nextPreviewId} • Confirm category & phone` : st.who)}</div>
+          </div>
+        `).join('')}
+      </div>
+    </div>
+
+    <div class="card stack-md" style="margin-top: 14px;">
       <div class="section-header" style="margin-bottom: 0;">
         <div>
-          <h2 class="section-title">Create New Collection Set</h2>
+          <h3 class="section-title">Assign Category &amp; Capture Device</h3>
           <p class="section-subtitle">
-            Next ID: <strong class="mono">${esc(nextPreviewId)}</strong>
+            Reserved Set ID: <strong class="mono">${esc(nextPreviewId)}</strong>
             ${activeAlloc ? ` • Assigned Range: Set${String(activeAlloc.startNumber).padStart(4, '0')}-Set${String(activeAlloc.endNumber).padStart(4, '0')}` : ' • Global Counter'}
           </p>
         </div>
-        <button id="btn-newset-guide" class="btn btn-secondary btn-sm" type="button">Before You Shoot: Photo Guide</button>
       </div>
 
       ${rangeWarning ? `
@@ -2556,6 +3535,16 @@ function renderNewSetView() {
       <div class="folder-preview-box">
         <span class="folder-preview-label">Client Delivery Folder Name (Bucket: ${esc(selectedBucket.label)})</span>
         <span class="folder-preview-value">${esc(previewFolder)}</span>
+      </div>
+
+      <div style="padding: 11px 13px; border-radius: 11px; background: var(--accent-soft); border: 1px solid #BFDBFE; font-size: 0.8rem; color: #1E3A8A;">
+        <strong>Capture Instructions (${esc(selectedBucket.label)}):</strong>
+        ${esc(selectedBucket.guidance || '')}
+        <ul style="margin: 6px 0 0 18px; padding: 0;">
+          <li><strong>Step 2 (Sharp Reference):</strong> Use your phone's native Camera app to shoot <strong>1 crisp sharp photo</strong> keeping subject and background sharp where practical.</li>
+          <li><strong>Step 3 (Blur Variations):</strong> Shoot the same subject/scene with natural blur effects — aim for <strong>8 photos total (min 5)</strong>.</li>
+          <li><strong>Consent &amp; EXIF:</strong> On iPhone keep <em>Camera → Formats → Most Compatible (.JPG)</em> and capture signed consent whenever people or pets appear.</li>
+        </ul>
       </div>
 
       <div>
@@ -2630,7 +3619,7 @@ function renderNewSetView() {
       </div>
 
       <button id="btn-create-set" class="btn btn-primary btn-block" type="button">
-        Create ${esc(previewFolder)} &amp; Import Photos
+        Reserve ${esc(nextPreviewId)} &amp; Start Set (${esc(previewFolder)})
       </button>
     </div>
   `;
@@ -3074,6 +4063,7 @@ function renderQuotasView() {
  * VIEW 4: COORDINATOR, DEVICES, DELIVERY & SUPABASE HUB
  * ========================================================================== */
 function renderDevicesAndExportView() {
+  const isAdmin = Boolean(state.adminAuth?.authenticated);
   const tabs = [
     ['coordinator', 'Coordinator & Ranges'],
     ['devices', `Devices (${state.devices.length})`],
@@ -3084,7 +4074,9 @@ function renderDevicesAndExportView() {
   viewRoot.innerHTML = `
     <div class="subtab-bar" role="tablist">
       ${tabs.map(([id, label]) => `
-        <button type="button" class="subtab-btn ${state.exportSubTab === id ? 'active' : ''}" data-subtab="${id}">${esc(label)}</button>
+        <button type="button" class="subtab-btn ${state.exportSubTab === id ? 'active' : ''}" data-subtab="${id}">
+          ${esc(label)}${!isAdmin && id !== 'devices' ? ' (Admin)' : ''}
+        </button>
       `).join('')}
     </div>
     <div id="subtab-content"></div>
@@ -3098,8 +4090,36 @@ function renderDevicesAndExportView() {
   });
 
   const subRoot = document.getElementById('subtab-content');
+  if (state.exportSubTab === 'devices') {
+    renderDevicesSubtab(subRoot);
+    return;
+  }
+
+  if (!isAdmin) {
+    subRoot.innerHTML = `
+      <div class="card">
+        <div class="section-header">
+          <div>
+            <h2 class="section-title">Admin Sign-In Required</h2>
+            <p class="section-subtitle">Coordinator ranges, client delivery packages, backups, and team Supabase sync require Admin authentication.</p>
+          </div>
+          <span class="badge badge-warn">Collector Mode</span>
+        </div>
+        <div class="row-gap">
+          <button id="btn-export-admin-login" class="btn btn-primary" type="button">Sign In as Admin</button>
+          <button id="btn-export-open-devices" class="btn btn-secondary" type="button">Manage Capture Devices</button>
+        </div>
+      </div>
+    `;
+    document.getElementById('btn-export-admin-login')?.addEventListener('click', openAdminLoginModal);
+    document.getElementById('btn-export-open-devices')?.addEventListener('click', () => {
+      state.exportSubTab = 'devices';
+      renderDevicesAndExportView();
+    });
+    return;
+  }
+
   if (state.exportSubTab === 'coordinator') renderCoordinatorSubtab(subRoot);
-  else if (state.exportSubTab === 'devices') renderDevicesSubtab(subRoot);
   else if (state.exportSubTab === 'delivery') renderDeliverySubtab(subRoot);
   else renderSupabaseSubtab(subRoot);
 }
@@ -4035,7 +5055,9 @@ function renderSupabaseSubtab(container) {
         conflicts: state.conflicts,
         sessionHistory: state.meta?.sessionHistory || [],
         rawBuffersByImageId: rawMap,
+        thumbnailsByImageId: state.thumbnails,
         uploadOriginals,
+        uploadThumbnails: uploadOriginals,
         uploadConsents: uploadOriginals
       });
       showToast(`Synced ${res.pushedSets} Sets & ${res.pushedImages} images to Supabase (${res.storageUploaded} binaries uploaded).`, 'pass', 4500);
@@ -4053,8 +5075,9 @@ function renderSupabaseSubtab(container) {
       const pulled = await pullWorkspaceFromSupabase(c);
       await db.applySupabasePull(pulled);
       await refreshData();
-      showToast(`Pulled ${pulled.sets.length} Sets & ${pulled.allocations.length} ranges from Supabase.`, 'pass');
+      showToast(`Pulled ${pulled.sets.length} Sets & ${pulled.images.length} photo(s) from Supabase.`, 'pass');
       renderSupabaseSubtab(container);
+      hydrateMissingRemoteThumbnails(state.images);
     } catch (err) {
       showToast(err.message, 'danger', 5000);
     }
@@ -4302,9 +5325,24 @@ function openConsentModal(set) {
   document.getElementById('btn-clear-sig')?.addEventListener('click', () => state.activeSigPad?.clear());
 
   modalPanel.querySelectorAll('[data-download-consent]').forEach((btn) => {
-    btn.addEventListener('click', () => {
+    btn.addEventListener('click', async () => {
       const rec = state.consents.find((c) => c.id === btn.dataset.downloadConsent);
-      if (rec?.pngBuffer) triggerDownload(rec.pngBuffer, `${set.setId}_Consent.png`, 'image/png');
+      if (!rec) return;
+      let buf = rec.pngBuffer;
+      if (!buf && rec.pngStoragePath) {
+        const cfg = state.meta?.supabaseConfig || {};
+        buf = await downloadConsentPngFromSupabaseStorage({
+          url: cfg.url,
+          anonKey: cfg.anonKey,
+          objectPath: rec.pngStoragePath
+        });
+        if (buf) {
+          await db.saveConsent({ ...rec, pngBuffer: buf });
+          await refreshData();
+        }
+      }
+      if (buf) triggerDownload(buf, `${set.setId}_${rec.participantId || 'Consent'}.png`, 'image/png');
+      else showToast('Consent PNG is not available locally or in Supabase Storage yet.', 'warn');
     });
   });
 
@@ -4830,6 +5868,10 @@ async function init() {
   });
   document.getElementById('btn-open-guide')?.addEventListener('click', () => openShootingGuideModal());
   document.getElementById('btn-open-settings')?.addEventListener('click', openSettingsModal);
+  document.getElementById('btn-admin-auth')?.addEventListener('click', () => {
+    if (state.adminAuth?.authenticated) openAdminAccountModal();
+    else openAdminLoginModal();
+  });
   offlineBtn?.addEventListener('click', openOfflineDiagnosticsModal);
 
   modalBackdrop?.addEventListener('click', (e) => {
@@ -4839,6 +5881,7 @@ async function init() {
   window.addEventListener('online', () => {
     refreshOfflineStatus();
     retryPendingQaUploads({ silent: true });
+    hydrateMissingRemoteThumbnails(state.images);
   });
   window.addEventListener('offline', refreshOfflineStatus);
 
@@ -4856,11 +5899,21 @@ async function init() {
     }
   }
 
+  state.adminAuth = await checkAdminSession();
+  updateAdminHeaderUi();
+
   await refreshOfflineStatus();
   render();
 
-  if (navigator.onLine && (state.meta?.pendingQaUploadSessionIds || []).length > 0) {
-    retryPendingQaUploads({ silent: true });
+  if (navigator.onLine) {
+    if (state.adminAuth?.authenticated) {
+      pullFromSupabaseAndHydrate({ silent: true });
+    } else {
+      hydrateMissingRemoteThumbnails(state.images);
+    }
+    if ((state.meta?.pendingQaUploadSessionIds || []).length > 0 || (state.meta?.pendingQaUploadSetIds || []).length > 0) {
+      retryPendingQaUploads({ silent: true });
+    }
   }
 
   setInterval(() => {

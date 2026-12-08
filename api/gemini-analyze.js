@@ -88,16 +88,16 @@ export function buildServerPrompt(setContext = {}, exifSummary = {}) {
     '3. Bokeh rules:',
     '   - Bokeh CAN be T (True) when main subject is sharp and background is nicely defocused — NEVER force Bokeh to F.',
     '   - If imageType is Bokeh, you MUST set bokehStrength to Weak or Strong AND bokehSource to Optical or Software.',
-    '   - For all non-Bokeh imageTypes, set bokehStrength="" and bokehSource="".',
+    '   - For all non-Bokeh imageTypes, set bokehStrength="None" and bokehSource="None".',
     '4. Zoom rule:',
     '   - Clear telephoto/zoom framing where the subject is sharp MUST be imageType="Sharp", tf="T", and zoomUsedAtCapture=true (NOT imageType="Zoom").',
     '   - Only use imageType="Zoom" when zoom introduces motion/optical softness or zoom blur.',
     '5. blurSeverity (Not Applicable, Mild, Moderate, Severe) & blurExtent (Not Applicable, Local, Global):',
     '   - If imageType="Sharp", set both to "Not Applicable".',
     '6. Monthly collectionBucket (exact enum): FoodDaily, Plants, Vehicles, Architecture, TextObjects, Animals, DistantViews, DetailObjects, PeoplePlan.',
-    '7. Delivery clientSubject (exact enum): People, PeopleGroup, Animal, Vehicle, DailyObject, Text, Plant, DetailObject, Distant, or "".',
+    '7. Delivery clientSubject (exact enum): People, PeopleGroup, Animal, Vehicle, DailyObject, Text, Plant, DetailObject, Distant, or "Unresolved".',
     '   - NEVER return "Architecture" as clientSubject.',
-    '   - If photo belongs to Architecture bucket: pick "Distant" (wide building/skyline), "DetailObject" (stone/glass/facade fine texture), or "Text" (prominent architectural signage/lettering), OR "" if ambiguous so human QA holds for clarification.',
+    '   - If photo belongs to Architecture bucket: pick "Distant" (wide building/skyline), "DetailObject" (stone/glass/facade fine texture), or "Text" (prominent architectural signage/lettering), OR "Unresolved" if ambiguous so human QA holds for clarification.',
     '   - For PeoplePlan: pick "People" for 1 person, "PeopleGroup" for >=2 people.',
     '8. lightingCategory (exact enum): Daylight, Indoor, LowLight, Night, Mixed.',
     '9. Consent check (critical): Set hasIdentifiablePeople=true (plus identifiablePeopleCount >= 1) whenever ANY recognizable human face/person or bystander appears (even in Vehicle, DailyObject, or Street shots). Set hasIdentifiablePets=true if a pet with recognizable features/tag/owner proximity appears.',
@@ -164,7 +164,7 @@ export function sanitizeServerAiAnalysis(raw, setContext = {}) {
   const hasIdentifiablePets = Boolean(input.hasIdentifiablePets);
 
   let clientSubject = '';
-  if (input.clientSubject === 'Architecture') {
+  if (input.clientSubject === 'Architecture' || input.clientSubject === 'Unresolved') {
     clientSubject = '';
     needsManualReview = true;
     flags.add('architecture_clarification_required');
@@ -254,12 +254,12 @@ const RESPONSE_SCHEMA = {
   properties: {
     tf: { type: 'STRING', enum: ['T', 'F'] },
     imageType: { type: 'STRING', enum: IMAGE_TYPE_CODES },
-    bokehStrength: { type: 'STRING', enum: ['', ...BOKEH_STRENGTHS] },
-    bokehSource: { type: 'STRING', enum: ['', ...BOKEH_SOURCE_CODES] },
+    bokehStrength: { type: 'STRING', enum: ['None', ...BOKEH_STRENGTHS] },
+    bokehSource: { type: 'STRING', enum: ['None', ...BOKEH_SOURCE_CODES] },
     blurSeverity: { type: 'STRING', enum: BLUR_SEVERITIES },
     blurExtent: { type: 'STRING', enum: BLUR_EXTENTS },
     collectionBucket: { type: 'STRING', enum: BUCKET_CODES },
-    clientSubject: { type: 'STRING', enum: ['', ...SUBJECT_CODES] },
+    clientSubject: { type: 'STRING', enum: ['Unresolved', ...SUBJECT_CODES] },
     lightingCategory: { type: 'STRING', enum: LIGHTING_CODES },
     zoomUsedAtCapture: { type: 'BOOLEAN' },
     hasIdentifiablePeople: { type: 'BOOLEAN' },

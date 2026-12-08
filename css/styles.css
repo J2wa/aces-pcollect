@@ -1384,6 +1384,13 @@ body {
   .hide-xs {
     display: none !important;
   }
+  .header-logo {
+    --aces-size: 36px !important;
+  }
+  .header-actions .btn-sm {
+    padding: 5px 10px;
+    font-size: 0.78rem;
+  }
 }
 
 /* ACES Start Session Hero & 4-Step Workflow */
@@ -1408,9 +1415,19 @@ body {
 .session-hero-brand {
   display: flex;
   align-items: center;
-  gap: 16px;
+  flex-wrap: wrap;
+  gap: 14px 18px;
   min-width: 0;
   flex: 1 1 260px;
+}
+
+.session-hero-brand aces-logo {
+  flex-shrink: 0;
+}
+
+.session-hero-brand > div {
+  flex: 1 1 200px;
+  min-width: 0;
 }
 
 .session-hero-title {

@@ -282,7 +282,7 @@ function renderSessionHeroOrActiveBarHtml() {
       <section class="session-hero" aria-label="Start Collection Session & Workflow">
         <div class="session-hero-top">
           <div class="session-hero-brand">
-            <aces-logo theme="dark" size="96" wordmark="show" label="ACES Intelligence"></aces-logo>
+            <aces-logo theme="dark" size="92" animate="none" wordmark="show" label="ACES Intelligence"></aces-logo>
             <div>
               <h2 class="session-hero-title">Ready for Field Collection</h2>
               <p class="session-hero-sub">

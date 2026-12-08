@@ -1,4 +1,4 @@
-const CACHE_NAME = 'blur-organizer-v8';
+const CACHE_NAME = 'blur-organizer-v10';
 const CORE_ASSETS = [
   './',
   './index.html',
@@ -20,8 +20,10 @@ const CORE_ASSETS = [
   './js/coordinator.js',
   './js/crypto-utils.js',
   './js/exif-parser.js',
+  './js/loading-ui.js',
   './js/naming.js',
   './js/quotas.js',
+  './js/role-workflow.js',
   './js/zip-writer.js',
   './js/xlsx-writer.js',
   './js/exporter.js',

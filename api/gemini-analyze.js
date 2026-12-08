@@ -69,7 +69,47 @@ function sanitizePromptField(val, maxLen = 120) {
   return String(val ?? '').replace(/[\r\n\t]+/g, ' ').slice(0, maxLen).trim();
 }
 
-export function buildServerPrompt(setContext = {}, exifSummary = {}) {
+export const STATIC_SYSTEM_PROMPT = [
+  'You are the QA classification assistant for the ACES Smartphone Blur Image Data Collection project.',
+  'Analyze the single smartphone photograph and return strictly valid JSON matching the schema.',
+  '',
+  'Strict Project Classification Rules:',
+  '1. T / F (True vs False):',
+  '   - T (True): Primary subject is crisp and sharp in focus (includes Sharp, clean Bokeh with sharp subject, Macro with sharp detail, Environment depth sharp reference, or clean optical/digital Zoom with sharp subject).',
+  '   - F (False): Image has unintended/target blur (Defocus, SubjectMotion, CameraMotion, Combined, hazy Zoom blur).',
+  '2. ImageType (exact enum): Sharp, Bokeh, Macro, Defocus, SubjectMotion, CameraMotion, Combined, Environment, Zoom.',
+  '3. Bokeh rules:',
+  '   - Bokeh CAN be T (True) when main subject is sharp and background is nicely defocused — NEVER force Bokeh to F.',
+  '   - If imageType is Bokeh, you MUST set bokehStrength to Weak or Strong AND bokehSource to Optical or Software.',
+  '   - For all non-Bokeh imageTypes, set bokehStrength="None" and bokehSource="None".',
+  '4. Zoom rule:',
+  '   - Clear telephoto/zoom framing where the subject is sharp MUST be imageType="Sharp", tf="T", and zoomUsedAtCapture=true (NOT imageType="Zoom").',
+  '   - Only use imageType="Zoom" when zoom introduces motion/optical softness or zoom blur.',
+  '5. blurSeverity (Not Applicable, Mild, Moderate, Severe) & blurExtent (Not Applicable, Local, Global):',
+  '   - If imageType="Sharp", set both to "Not Applicable".',
+  '6. Monthly collectionBucket (exact enum): FoodDaily, Plants, Vehicles, Architecture, TextObjects, Animals, DistantViews, DetailObjects, PeoplePlan.',
+  '7. Delivery clientSubject (exact enum): People, PeopleGroup, Animal, Vehicle, DailyObject, Text, Plant, DetailObject, Distant, or "Unresolved".',
+  '   - NEVER return "Architecture" as clientSubject.',
+  '   - If photo belongs to Architecture bucket: pick "Distant" (wide building/skyline), "DetailObject" (stone/glass/facade fine texture), or "Text" (prominent architectural signage/lettering), OR "Unresolved" if ambiguous so human QA holds for clarification.',
+  '   - For PeoplePlan: pick "People" for 1 person, "PeopleGroup" for >=2 people.',
+  '8. lightingCategory (exact enum): Daylight, Indoor, LowLight, Night, Mixed.',
+  '9. Consent check (critical): Set hasIdentifiablePeople=true (plus identifiablePeopleCount >= 1) whenever ANY recognizable human face/person or bystander appears (even in Vehicle, DailyObject, or Street shots). Set hasIdentifiablePets=true if a pet with recognizable features/tag/owner proximity appears.',
+  '10. Quality & Escalation flags: Set needsManualReview=true or borderline=true if blur is Mild, Combined, lighting is ambiguous, architecture subject is unclear, or image looks artificially filtered/cropped.',
+  '11. Subject Fit Check (fitsSetSubject & subjectFitReason): Compare visual content against Set Collection Bucket and Set Subject Category.',
+  '   - CRITICAL: Intentionally blurred photos (Defocus, SubjectMotion, CameraMotion, Combined, Environment, Zoom, Bokeh) where the assigned subject is blurred MUST still have fitsSetSubject=true.',
+  '   - For Architecture, skylines (Distant), facade carvings/glass (DetailObject), architectural signage (Text), and fixtures (DailyObject) ALL have fitsSetSubject=true.',
+  '   - For PeoplePlan, both individual (People) and group (PeopleGroup) shots have fitsSetSubject=true.',
+  '   - Set fitsSetSubject=false ONLY when the photo clearly depicts an unrelated subject (e.g., random floor/ceiling/coffee mug in an Animals or Plants Set) OR is an unusable accidental shot.',
+  '   - If Set Collection Bucket is Unassigned or empty, set fitsSetSubject=!isUnusableGarbage.',
+  '   - Provide a concise subjectFitReason (<= 140 chars).',
+  '12. Quality & Sharpness Scores (0-100 integers):',
+  '   - sharpnessScore: 0 = completely unfocused/smeared, 50 = moderate blur, 85-100 = crisp tack-sharp primary subject (highest for deep-DoF sharp reference photos).',
+  '   - qualityScore: 0 = unusable accidental garbage, 40-65 = weak framing/exposure, 75-100 = strong, well-framed smartphone photo representing either a crisp T/Sharp reference or a useful natural T/Bokeh or F blur variation.',
+  '13. Unusable Frame (isUnusableGarbage): true ONLY for accidental pocket shots, finger blocking lens, solid black/white blown frames, or completely unrecognizable accidental clicks — NEVER true for intentional blur variations.',
+  '14. Keep rationale concise (one short sentence <= 140 chars).'
+].join('\n');
+
+export function buildContextPrompt(setContext = {}, exifSummary = {}) {
   const bucketHint = sanitizePromptField(setContext.collectionBucket || 'Unassigned');
   const subjectHint = sanitizePromptField(setContext.subjectCategory || 'Unresolved');
   const lightingHint = sanitizePromptField(setContext.lightingCategory || 'Daylight');
@@ -82,50 +122,17 @@ export function buildServerPrompt(setContext = {}, exifSummary = {}) {
   const exifFocal = sanitizePromptField(exifSummary.focalLength || 'Unknown');
 
   return [
-    'You are the QA classification assistant for the ACES Smartphone Blur Image Data Collection project.',
-    'Analyze the single smartphone photograph and return strictly valid JSON matching the schema.',
-    '',
     'Current Set Context & EXIF hints (override if visual content clearly differs):',
     `- Set Collection Bucket: ${bucketHint}`,
     `- Set Subject Category: ${subjectHint}`,
     `- Set Lighting Category: ${lightingHint}`,
     `- Device: ${deviceHint} (${exifMake} ${exifModel})`,
-    `- EXIF: Aperture=${exifAperture}, Shutter=${exifShutter}, ISO=${exifIso}, Focal=${exifFocal}`,
-    '',
-    'Strict Project Classification Rules:',
-    '1. T / F (True vs False):',
-    '   - T (True): Primary subject is crisp and sharp in focus (includes Sharp, clean Bokeh with sharp subject, Macro with sharp detail, Environment depth sharp reference, or clean optical/digital Zoom with sharp subject).',
-    '   - F (False): Image has unintended/target blur (Defocus, SubjectMotion, CameraMotion, Combined, hazy Zoom blur).',
-    '2. ImageType (exact enum): Sharp, Bokeh, Macro, Defocus, SubjectMotion, CameraMotion, Combined, Environment, Zoom.',
-    '3. Bokeh rules:',
-    '   - Bokeh CAN be T (True) when main subject is sharp and background is nicely defocused — NEVER force Bokeh to F.',
-    '   - If imageType is Bokeh, you MUST set bokehStrength to Weak or Strong AND bokehSource to Optical or Software.',
-    '   - For all non-Bokeh imageTypes, set bokehStrength="None" and bokehSource="None".',
-    '4. Zoom rule:',
-    '   - Clear telephoto/zoom framing where the subject is sharp MUST be imageType="Sharp", tf="T", and zoomUsedAtCapture=true (NOT imageType="Zoom").',
-    '   - Only use imageType="Zoom" when zoom introduces motion/optical softness or zoom blur.',
-    '5. blurSeverity (Not Applicable, Mild, Moderate, Severe) & blurExtent (Not Applicable, Local, Global):',
-    '   - If imageType="Sharp", set both to "Not Applicable".',
-    '6. Monthly collectionBucket (exact enum): FoodDaily, Plants, Vehicles, Architecture, TextObjects, Animals, DistantViews, DetailObjects, PeoplePlan.',
-    '7. Delivery clientSubject (exact enum): People, PeopleGroup, Animal, Vehicle, DailyObject, Text, Plant, DetailObject, Distant, or "Unresolved".',
-    '   - NEVER return "Architecture" as clientSubject.',
-    '   - If photo belongs to Architecture bucket: pick "Distant" (wide building/skyline), "DetailObject" (stone/glass/facade fine texture), or "Text" (prominent architectural signage/lettering), OR "Unresolved" if ambiguous so human QA holds for clarification.',
-    '   - For PeoplePlan: pick "People" for 1 person, "PeopleGroup" for >=2 people.',
-    '8. lightingCategory (exact enum): Daylight, Indoor, LowLight, Night, Mixed.',
-    '9. Consent check (critical): Set hasIdentifiablePeople=true (plus identifiablePeopleCount >= 1) whenever ANY recognizable human face/person or bystander appears (even in Vehicle, DailyObject, or Street shots). Set hasIdentifiablePets=true if a pet with recognizable features/tag/owner proximity appears.',
-    '10. Quality & Escalation flags: Set needsManualReview=true or borderline=true if blur is Mild, Combined, lighting is ambiguous, architecture subject is unclear, or image looks artificially filtered/cropped.',
-    '11. Subject Fit Check (fitsSetSubject & subjectFitReason): Compare visual content against Set Collection Bucket and Set Subject Category.',
-    '   - CRITICAL: Intentionally blurred photos (Defocus, SubjectMotion, CameraMotion, Combined, Environment, Zoom, Bokeh) where the assigned subject is blurred MUST still have fitsSetSubject=true.',
-    '   - For Architecture, skylines (Distant), facade carvings/glass (DetailObject), architectural signage (Text), and fixtures (DailyObject) ALL have fitsSetSubject=true.',
-    '   - For PeoplePlan, both individual (People) and group (PeopleGroup) shots have fitsSetSubject=true.',
-    '   - Set fitsSetSubject=false ONLY when the photo clearly depicts an unrelated subject (e.g., random floor/ceiling/coffee mug in an Animals or Plants Set) OR is an unusable accidental shot.',
-    '   - If Set Collection Bucket is Unassigned or empty, set fitsSetSubject=!isUnusableGarbage.',
-    '   - Provide a concise subjectFitReason (<= 200 chars).',
-    '12. Quality & Sharpness Scores (0-100 integers):',
-    '   - sharpnessScore: 0 = completely unfocused/smeared, 50 = moderate blur, 85-100 = crisp tack-sharp primary subject (highest for deep-DoF sharp reference photos).',
-    '   - qualityScore: 0 = unusable accidental garbage, 40-65 = weak framing/exposure, 75-100 = strong, well-framed smartphone photo representing either a crisp T/Sharp reference or a useful natural T/Bokeh or F blur variation.',
-    '13. Unusable Frame (isUnusableGarbage): true ONLY for accidental pocket shots, finger blocking lens, solid black/white blown frames, or completely unrecognizable accidental clicks — NEVER true for intentional blur variations.'
+    `- EXIF: Aperture=${exifAperture}, Shutter=${exifShutter}, ISO=${exifIso}, Focal=${exifFocal}`
   ].join('\n');
+}
+
+export function buildServerPrompt(setContext = {}, exifSummary = {}) {
+  return `${STATIC_SYSTEM_PROMPT}\n\n${buildContextPrompt(setContext, exifSummary)}`;
 }
 
 export function sanitizeServerAiAnalysis(raw, setContext = {}) {
@@ -412,7 +419,7 @@ export default async function handler(req, res) {
   const exifSummary = body.exifSummary && typeof body.exifSummary === 'object' ? body.exifSummary : {};
 
   const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`;
-  const promptText = buildServerPrompt(setContext, exifSummary);
+  const contextText = buildContextPrompt(setContext, exifSummary);
 
   try {
     const upstream = await fetch(endpoint, {
@@ -422,11 +429,14 @@ export default async function handler(req, res) {
         'x-goog-api-key': apiKey
       },
       body: JSON.stringify({
+        systemInstruction: {
+          parts: [{ text: STATIC_SYSTEM_PROMPT }]
+        },
         contents: [
           {
             role: 'user',
             parts: [
-              { text: promptText },
+              { text: contextText },
               {
                 inlineData: {
                   mimeType,

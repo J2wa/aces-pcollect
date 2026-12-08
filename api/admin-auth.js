@@ -1,10 +1,29 @@
 import crypto from 'node:crypto';
 
 const DEFAULT_ADMIN_EMAIL = (process.env.ADMIN_EMAIL || 'admin@acesintelligence.xyz').trim().toLowerCase();
+const WORKSPACE_DOMAIN = (process.env.WORKSPACE_DOMAIN || 'acesintelligence.xyz').trim().toLowerCase();
 const DEFAULT_SALT = 'aces_admin_v1_salt_9f3c2a7e';
 const DEFAULT_SCRYPT_HEX = '89b591f439c764bc07f6083c76cceeded92446c3373577d9897b7ff0a1073f34';
 const COOKIE_NAME = 'aces_admin_session';
 const SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+
+export function isValidWorkspaceEmail(email, domain = WORKSPACE_DOMAIN) {
+  const norm = String(email || '').trim().toLowerCase();
+  const cleanDomain = String(domain || WORKSPACE_DOMAIN).trim().toLowerCase();
+  if (!norm || !cleanDomain) return false;
+  if (!/^[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}$/i.test(norm)) return false;
+  return norm.endsWith(`@${cleanDomain}`);
+}
+
+export function deriveDisplayNameFromEmail(email) {
+  const local = String(email || '').trim().split('@')[0] || '';
+  const words = local
+    .split(/[._+-]+/)
+    .map((w) => w.trim())
+    .filter(Boolean)
+    .map((w) => w.charAt(0).toUpperCase() + w.slice(1).toLowerCase());
+  return (words.join(' ') || local || 'Collector').slice(0, 60);
+}
 
 function getSessionSecret() {
   if (process.env.ADMIN_SESSION_SECRET) {
@@ -40,10 +59,24 @@ function verifyPassword(password) {
   return safeEqualHex(derived, DEFAULT_SCRYPT_HEX);
 }
 
-function signToken(email) {
+function verifyEmployeePassword(password) {
+  const requiredPwd = process.env.WORKSPACE_PASSWORD || process.env.EMPLOYEE_PASSWORD || '';
+  if (!requiredPwd) return true;
+  const pwd = String(password ?? '');
+  if (!pwd) return false;
+  const actualHash = crypto.createHash('sha256').update(pwd).digest('hex');
+  const expectedHash = crypto.createHash('sha256').update(requiredPwd).digest('hex');
+  return safeEqualHex(actualHash, expectedHash);
+}
+
+function signToken(email, role = 'admin', displayName = '') {
+  const cleanRole = role === 'employee' ? 'employee' : 'admin';
+  const resolvedName = String(displayName || '').trim().slice(0, 60) ||
+    (cleanRole === 'admin' ? 'Admin' : deriveDisplayNameFromEmail(email));
   const payloadObj = {
     email,
-    role: 'admin',
+    role: cleanRole,
+    displayName: resolvedName,
     exp: Date.now() + SESSION_TTL_MS
   };
   const payloadB64 = Buffer.from(JSON.stringify(payloadObj), 'utf8').toString('base64url');
@@ -72,7 +105,12 @@ function verifyToken(token) {
 
   try {
     const parsed = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf8'));
-    if (!parsed || parsed.role !== 'admin' || typeof parsed.exp !== 'number' || parsed.exp <= Date.now()) {
+    if (
+      !parsed ||
+      (parsed.role !== 'admin' && parsed.role !== 'employee') ||
+      typeof parsed.exp !== 'number' ||
+      parsed.exp <= Date.now()
+    ) {
       return null;
     }
     return parsed;
@@ -125,8 +163,9 @@ export default async function handler(req, res) {
       res.status(200).json({
         ok: true,
         authenticated: true,
-        role: 'admin',
-        email: verified.email
+        role: verified.role,
+        email: verified.email,
+        displayName: verified.displayName || (verified.role === 'admin' ? 'Admin' : deriveDisplayNameFromEmail(verified.email))
       });
     } else {
       res.status(200).json({
@@ -171,21 +210,56 @@ export default async function handler(req, res) {
 
   const email = String(body.email || '').trim().toLowerCase();
   const password = String(body.password || '');
-  if (!email || !password || email !== DEFAULT_ADMIN_EMAIL || !verifyPassword(password)) {
-    res.status(401).json({
-      ok: false,
-      authenticated: false,
-      error: 'Invalid admin email or password.'
+  const displayName = String(body.displayName || '').trim().slice(0, 60);
+
+  if (email === DEFAULT_ADMIN_EMAIL) {
+    if (!password || !verifyPassword(password)) {
+      res.status(401).json({
+        ok: false,
+        authenticated: false,
+        error: 'Invalid admin email or password.'
+      });
+      return;
+    }
+
+    const token = signToken(DEFAULT_ADMIN_EMAIL, 'admin', 'Admin');
+    res.setHeader('Set-Cookie', buildCookie(token, SESSION_TTL_MS / 1000, req));
+    res.status(200).json({
+      ok: true,
+      authenticated: true,
+      role: 'admin',
+      email: DEFAULT_ADMIN_EMAIL,
+      displayName: 'Admin'
     });
     return;
   }
 
-  const token = signToken(DEFAULT_ADMIN_EMAIL);
-  res.setHeader('Set-Cookie', buildCookie(token, SESSION_TTL_MS / 1000, req));
-  res.status(200).json({
-    ok: true,
-    authenticated: true,
-    role: 'admin',
-    email: DEFAULT_ADMIN_EMAIL
+  if (isValidWorkspaceEmail(email)) {
+    if (!verifyEmployeePassword(password)) {
+      res.status(401).json({
+        ok: false,
+        authenticated: false,
+        error: 'Invalid workspace passcode.'
+      });
+      return;
+    }
+
+    const resolvedName = displayName || deriveDisplayNameFromEmail(email);
+    const token = signToken(email, 'employee', resolvedName);
+    res.setHeader('Set-Cookie', buildCookie(token, SESSION_TTL_MS / 1000, req));
+    res.status(200).json({
+      ok: true,
+      authenticated: true,
+      role: 'employee',
+      email,
+      displayName: resolvedName
+    });
+    return;
+  }
+
+  res.status(401).json({
+    ok: false,
+    authenticated: false,
+    error: `Use an @${WORKSPACE_DOMAIN} workspace email address.`
   });
 }

@@ -17,9 +17,14 @@ import {
   TARGET_SET_IMAGES
 } from './constants.js';
 import {
+  ADMIN_EMAIL,
   checkAdminSession,
+  classifyWorkspaceEmail,
+  deriveDisplayNameFromEmail,
   loginAdmin,
-  logoutAdmin
+  loginWorkspace,
+  logoutAdmin,
+  WORKSPACE_DOMAIN
 } from './admin-auth-client.js';
 import {
   buildCuratedRecords,
@@ -71,8 +76,35 @@ import {
   requiresSecondReview,
   validateSet
 } from './naming.js';
+import {
+  finishAiProgress,
+  finishGlobalLoading,
+  isAiRunning,
+  isImageAiLoading,
+  patchImageAiOverlays,
+  renderAiLoadingCardHtml,
+  renderGlobalActivityBars,
+  setButtonLoading,
+  startAiProgress,
+  startGlobalLoading,
+  updateAiProgress,
+  updateGlobalLoading
+} from './loading-ui.js';
 import { inspectOfflineCapabilities } from './offline-status.js';
 import { computeQuotaMetrics } from './quotas.js';
+import {
+  buildImportTagDefaults,
+  buildSubmissionDeviceLedger,
+  computeCollectorSessionStage,
+  getEffectiveRole,
+  getTabsForRole,
+  isAdminUser,
+  isEmployeeUser,
+  isWorkspaceAuthenticated,
+  normalizeTabForRole,
+  OPTIONAL_CAPTURE_EFFECTS,
+  REQUIRED_BLUR_EFFECTS
+} from './role-workflow.js';
 import { buildShootingGuideHtml } from './shooting-guide.js';
 import {
   buildOriginalStoragePath,
@@ -99,14 +131,22 @@ import {
 import { buildDeliveryManifestXlsx } from './xlsx-writer.js';
 
 const state = {
-  tab: 'dashboard', // 'dashboard' | 'sets' | 'new-set' | 'quotas' | 'devices-export'
+  tab: 'capture', // Collector/Employee: 'capture' | 'sets' | 'guide' ; Admin: 'dashboard' | 'sets' | 'quotas' | 'devices-export'
   exportSubTab: 'coordinator', // 'coordinator' | 'devices' | 'delivery' | 'supabase'
   activeSetId: null,
   setSearch: '',
   setFilter: 'all',
+  collectorSetFilter: 'all',
   photoFilter: 'all',
   qaQueueFilter: 'awaiting',
   adminGallerySetFilter: 'all',
+  adminSubmissionEmployeeFilter: 'all',
+  adminSubmissionDeviceFilter: 'all',
+  adminPreviewAsCollector: false,
+  loginMode: 'workspace', // 'workspace' | 'admin'
+  workspaceDomain: WORKSPACE_DOMAIN,
+  workspacePasswordRequired: false,
+  collectorUploadSlotType: 'auto',
   newSetDraft: {
     collectionBucket: 'FoodDaily',
     subjectCategory: 'DailyObject',
@@ -131,6 +171,7 @@ const state = {
     authenticated: false,
     role: 'collector',
     email: null,
+    displayName: null,
     mode: null
   },
   cloudThumbLoading: new Set(),
@@ -141,8 +182,10 @@ const state = {
   geminiServerEnabled: false,
   geminiModel: 'gemini-3.5-flash-lite',
   aiBusy: false,
+  aiCancelRequested: false,
   aiProgressText: '',
   uploadingSession: false,
+  renderSeq: 0,
   reviewPane: {
     expanded: true,
     leftId: null,
@@ -153,25 +196,161 @@ const state = {
   activeSigPad: null
 };
 
+const appHeader = document.getElementById('app-header');
+const headerLogo = document.getElementById('header-aces-logo');
+const roleBadge = document.getElementById('role-badge');
+const brandSub = document.getElementById('brand-sub');
 const viewRoot = document.getElementById('view-root');
 const preflightBanner = document.getElementById('preflight-banner');
 const modalBackdrop = document.getElementById('modal-backdrop');
 const modalPanel = document.getElementById('modal-panel');
 const offlineBtn = document.getElementById('btn-offline-status');
 const headerSessionBtn = document.getElementById('btn-header-session');
+const openGuideBtn = document.getElementById('btn-open-guide');
+const adminPreviewToggleBtn = document.getElementById('btn-admin-preview-toggle');
+const openSettingsBtn = document.getElementById('btn-open-settings');
 const adminAuthBtn = document.getElementById('btn-admin-auth');
+const adminPreviewBanner = document.getElementById('admin-preview-banner');
+const bottomNav = document.getElementById('bottom-nav');
+const bottomNavInner = document.getElementById('bottom-nav-inner');
+
+function getRole() {
+  return getEffectiveRole(state.adminAuth, state.adminPreviewAsCollector);
+}
+
+function getDeviceDisplayLabel(deviceId) {
+  const dev = state.devices.find((d) => d.deviceId === deviceId);
+  if (!dev) return deviceId || 'Unknown Device';
+  const modelText = `${dev.manufacturer || ''} ${dev.model || ''}`.trim();
+  return modelText ? `${dev.deviceId} — ${modelText}` : dev.deviceId;
+}
+
+function getCaptureClientLabel() {
+  if (typeof navigator === 'undefined') return 'Web Browser';
+  const ua = String(navigator.userAgent || '');
+  if (/iPhone/i.test(ua)) return 'iPhone (iOS)';
+  if (/iPad/i.test(ua)) return 'iPad (iPadOS)';
+  if (/Android/i.test(ua)) return 'Android Device';
+  if (/Macintosh|Mac OS X/i.test(ua)) return 'Mac Desktop';
+  if (/Windows/i.test(ua)) return 'Windows Desktop';
+  if (/Linux/i.test(ua)) return 'Linux Browser';
+  return 'Web Browser';
+}
+
+function getSignedInIdentity() {
+  const auth = state.adminAuth || {};
+  const email = auth.email || state.meta?.activeCollectorEmail || null;
+  const name =
+    auth.displayName ||
+    state.meta?.activeCollectorId ||
+    (email ? deriveDisplayNameFromEmail(email) : 'Collector-1');
+  return { email, name };
+}
+
+const TAB_ICONS = {
+  capture: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z"/><circle cx="12" cy="13" r="4"/></svg>',
+  sets: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h5l2 2h7a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>',
+  guide: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="6" y="2" width="12" height="20" rx="2"/><path d="M12 18h.01"/></svg>',
+  dashboard: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="7" height="9" rx="1"/><rect x="14" y="3" width="7" height="5" rx="1"/><rect x="14" y="12" width="7" height="9" rx="1"/><rect x="3" y="16" width="7" height="5" rx="1"/></svg>',
+  quotas: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 20V10M10 20V4M16 20v-7M22 20H2"/></svg>',
+  'devices-export': '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"/><polyline points="3.27 6.96 12 12.01 20.73 6.96"/><line x1="12" y1="22.08" x2="12" y2="12"/></svg>'
+};
+
+function renderAppChrome() {
+  const authed = isWorkspaceAuthenticated(state.adminAuth);
+  if (appHeader) appHeader.hidden = !authed;
+  if (bottomNav) bottomNav.hidden = !authed;
+
+  if (!authed) {
+    if (adminPreviewBanner) adminPreviewBanner.hidden = true;
+    if (preflightBanner) preflightBanner.hidden = true;
+    return;
+  }
+
+  const role = getRole();
+  const isAdmin = role === 'admin';
+  const adminAccount = isAdminUser(state.adminAuth);
+  const employeeAccount = isEmployeeUser(state.adminAuth);
+  const normalizedTab = normalizeTabForRole(state.tab, role);
+  if (normalizedTab !== state.tab) {
+    state.tab = normalizedTab;
+  }
+
+  appHeader?.classList.toggle('is-admin', isAdmin);
+  headerLogo?.setAttribute('theme', isAdmin ? 'dark' : 'light');
+
+  if (roleBadge) {
+    if (isAdmin) {
+      roleBadge.textContent = 'Admin Console';
+      roleBadge.className = 'badge badge-pass';
+    } else if (adminAccount && state.adminPreviewAsCollector) {
+      roleBadge.textContent = 'Employee View';
+      roleBadge.className = 'badge badge-warn';
+    } else {
+      roleBadge.textContent = 'Employee';
+      roleBadge.className = 'badge badge-info';
+    }
+  }
+  if (brandSub) {
+    if (state.adminAuth?.email) {
+      brandSub.textContent = state.adminAuth.email;
+    } else {
+      const colId = state.meta?.activeCollectorId;
+      brandSub.textContent = colId ? `ACES • ${colId}` : 'ACES Intelligence';
+    }
+  }
+
+  if (openGuideBtn) openGuideBtn.hidden = isAdmin;
+  if (adminPreviewToggleBtn) {
+    adminPreviewToggleBtn.hidden = !isAdmin;
+    adminPreviewToggleBtn.textContent = 'Employee View';
+  }
+  if (openSettingsBtn) {
+    openSettingsBtn.textContent = isAdmin ? 'Settings' : 'Profile';
+  }
+
+  if (adminAuthBtn) {
+    if (adminAccount) {
+      adminAuthBtn.textContent = 'Admin ✓';
+      adminAuthBtn.className = 'btn btn-pass btn-sm';
+      adminAuthBtn.title = `Signed in as ${state.adminAuth.email || 'Admin'}`;
+    } else if (employeeAccount) {
+      adminAuthBtn.textContent = 'Account';
+      adminAuthBtn.className = 'btn btn-secondary btn-sm';
+      adminAuthBtn.title = `Signed in as ${state.adminAuth.email}`;
+    } else {
+      adminAuthBtn.textContent = 'Sign In';
+      adminAuthBtn.className = 'btn btn-ghost btn-sm';
+      adminAuthBtn.title = 'Sign in with your ACES workspace email';
+    }
+  }
+
+  if (adminPreviewBanner) {
+    adminPreviewBanner.hidden = !(adminAccount && state.adminPreviewAsCollector);
+  }
+
+  updateSessionHeaderAndTimers();
+
+  if (bottomNav && bottomNavInner) {
+    bottomNav.classList.toggle('is-admin', isAdmin);
+    const tabs = getTabsForRole(role);
+    bottomNavInner.className = `bottom-nav-inner ${isAdmin ? 'bottom-nav-cols-4' : 'bottom-nav-cols-3'}`;
+    bottomNavInner.innerHTML = tabs
+      .map((t) => `
+        <button class="nav-item ${state.tab === t.id ? 'active' : ''}" type="button" data-tab="${esc(t.id)}">
+          ${TAB_ICONS[t.id] || ''}
+          <span>${esc(t.label)}</span>
+        </button>
+      `)
+      .join('');
+    bottomNavInner.querySelectorAll('.nav-item').forEach((btn) => {
+      btn.addEventListener('click', () => setActiveTab(btn.dataset.tab));
+    });
+  }
+}
 
 function updateAdminHeaderUi() {
-  if (!adminAuthBtn) return;
-  if (state.adminAuth?.authenticated) {
-    adminAuthBtn.textContent = 'Admin ✓';
-    adminAuthBtn.className = 'btn btn-pass btn-sm';
-    adminAuthBtn.title = `Signed in as ${state.adminAuth.email || 'Admin'}`;
-  } else {
-    adminAuthBtn.textContent = 'Admin Login';
-    adminAuthBtn.className = 'btn btn-secondary btn-sm';
-    adminAuthBtn.title = 'Sign in as Admin for QA review, full image gallery & client exports';
-  }
+  renderAppChrome();
 }
 
 function formatSessionElapsed(startedAtIso) {
@@ -191,13 +370,14 @@ function formatSessionElapsed(startedAtIso) {
 function updateSessionHeaderAndTimers() {
   const active = state.meta?.activeSession || null;
   const elapsed = active ? formatSessionElapsed(active.startedAt) : '';
+  const isCollector = getRole() === 'collector';
   if (headerSessionBtn) {
-    if (active) {
+    if (isCollector && active) {
+      headerSessionBtn.hidden = false;
       headerSessionBtn.textContent = `Session · ${elapsed}`;
       headerSessionBtn.className = 'btn btn-pass btn-sm mono';
     } else {
-      headerSessionBtn.textContent = 'Start Set';
-      headerSessionBtn.className = 'btn btn-primary btn-sm';
+      headerSessionBtn.hidden = true;
     }
   }
   document.querySelectorAll('.session-timer-text').forEach((el) => {
@@ -277,15 +457,16 @@ async function refreshData() {
 }
 
 function updatePreflightBanner() {
-  preflightBanner.hidden = Boolean(state.meta?.preflightDismissed);
+  if (!preflightBanner) return;
+  const authed = isWorkspaceAuthenticated(state.adminAuth);
+  preflightBanner.hidden = !authed || getRole() === 'admin' || Boolean(state.meta?.preflightDismissed);
 }
 
 function setActiveTab(tab) {
-  state.tab = tab;
-  if (tab !== 'sets') state.activeSetId = null;
-  document.querySelectorAll('.nav-item').forEach((btn) => {
-    btn.classList.toggle('active', btn.dataset.tab === tab);
-  });
+  const role = getRole();
+  const nextTab = normalizeTabForRole(tab, role);
+  state.tab = nextTab;
+  if (nextTab !== 'sets') state.activeSetId = null;
   render();
 }
 
@@ -316,25 +497,285 @@ function openModal(html) {
   modalBackdrop.classList.remove('hidden');
 }
 
-function render() {
-  updatePreflightBanner();
-  clearReviewObjectUrls();
-  if (state.tab === 'dashboard') {
-    renderDashboardView();
-  } else if (state.tab === 'sets') {
-    if (state.activeSetId && state.sets.some((s) => s.setId === state.activeSetId)) {
-      renderSetWorkspace(state.activeSetId);
-    } else {
-      state.activeSetId = null;
-      renderSetsList();
+function renderWorkspaceLoginPage() {
+  const domain = state.workspaceDomain || WORKSPACE_DOMAIN;
+  const isAdminMode = state.loginMode === 'admin';
+  const defaultEmail = isAdminMode ? ADMIN_EMAIL : '';
+
+  viewRoot.innerHTML = `
+    <div class="login-page-shell">
+      <section class="login-card" aria-label="ACES Workspace Sign-In">
+        <div class="login-header">
+          <aces-logo size="54" animate="none" wordmark="hide" label="ACES Intelligence"></aces-logo>
+          <h1 class="login-title">ACES Workspace Sign-In</h1>
+          <p class="login-subtitle">
+            Sign in with your <span class="mono">@${esc(domain)}</span> workspace email.<br>
+            Admins open the QA Dashboard automatically; employees enter the Capture workspace.
+          </p>
+        </div>
+
+        <div class="login-mode-tabs" role="tablist" aria-label="Sign-in mode">
+          <button
+            id="btn-login-mode-workspace"
+            class="login-mode-btn ${!isAdminMode ? 'active' : ''}"
+            type="button"
+            role="tab"
+            aria-selected="${!isAdminMode ? 'true' : 'false'}"
+          >
+            Workspace Login
+          </button>
+          <button
+            id="btn-login-mode-admin"
+            class="login-mode-btn ${isAdminMode ? 'active' : ''}"
+            type="button"
+            role="tab"
+            aria-selected="${isAdminMode ? 'true' : 'false'}"
+          >
+            Admin Sign-In
+          </button>
+        </div>
+
+        <div id="login-error-box" class="login-error-box" hidden role="alert"></div>
+
+        <form id="form-workspace-login" class="stack-md" novalidate>
+          <div>
+            <label class="field-label" for="login-email">Workspace Email</label>
+            <input
+              id="login-email"
+              class="input"
+              type="email"
+              autocomplete="email"
+              required
+              placeholder="name@${esc(domain)}"
+              value="${esc(defaultEmail)}"
+            >
+          </div>
+
+          <div id="login-role-pill" class="login-role-pill">
+            <span>Enter your <span class="mono">@${esc(domain)}</span> email to continue</span>
+            <span class="badge badge-info">Auto-Route</span>
+          </div>
+
+          <div id="login-display-name-wrap" hidden>
+            <label class="field-label" for="login-display-name">Display Name (Optional)</label>
+            <input
+              id="login-display-name"
+              class="input"
+              type="text"
+              autocomplete="name"
+              maxlength="60"
+              placeholder="e.g., Alex Chen"
+            >
+          </div>
+
+          <div id="login-password-wrap" ${!isAdminMode && !state.workspacePasswordRequired ? 'hidden' : ''}>
+            <label class="field-label" for="login-password">${isAdminMode ? 'Admin Password' : 'Workspace Passcode'}</label>
+            <input
+              id="login-password"
+              class="input"
+              type="password"
+              autocomplete="current-password"
+              ${isAdminMode || state.workspacePasswordRequired ? 'required' : ''}
+              placeholder="${isAdminMode ? 'Enter admin password' : 'Enter workspace passcode'}"
+            >
+          </div>
+
+          <button id="btn-login-submit" class="btn btn-primary btn-block" type="submit">
+            ${isAdminMode ? 'Sign In to Admin Dashboard' : 'Continue to Workspace'}
+          </button>
+        </form>
+
+        <div class="login-footer-note">
+          <span class="mono">${esc(ADMIN_EMAIL)}</span> → Admin Dashboard &nbsp;•&nbsp; Other <span class="mono">@${esc(domain)}</span> → Employee Workspace<br>
+          Workspace credentials only — no Google sign-in required.
+        </div>
+      </section>
+    </div>
+  `;
+
+  const emailInp = document.getElementById('login-email');
+  const nameWrap = document.getElementById('login-display-name-wrap');
+  const nameInp = document.getElementById('login-display-name');
+  const pwdWrap = document.getElementById('login-password-wrap');
+  const pwdInp = document.getElementById('login-password');
+  const rolePill = document.getElementById('login-role-pill');
+  const errBox = document.getElementById('login-error-box');
+  const submitBtn = document.getElementById('btn-login-submit');
+
+  const syncRoleHint = () => {
+    const raw = (emailInp?.value || '').trim();
+    const kind = classifyWorkspaceEmail(raw, { workspaceDomain: domain });
+    if (rolePill) {
+      if (!raw) {
+        rolePill.className = 'login-role-pill';
+        rolePill.innerHTML = `<span>Enter your <span class="mono">@${esc(domain)}</span> email to continue</span><span class="badge badge-info">Auto-Route</span>`;
+      } else if (kind === 'admin') {
+        rolePill.className = 'login-role-pill is-admin';
+        rolePill.innerHTML = '<span>Recognized Admin account</span><span class="badge badge-pass">Admin Dashboard</span>';
+      } else if (kind === 'employee') {
+        const derived = deriveDisplayNameFromEmail(raw);
+        rolePill.className = 'login-role-pill is-employee';
+        rolePill.innerHTML = `<span>Employee: <strong>${esc(derived)}</strong></span><span class="badge badge-info">Capture Workspace</span>`;
+      } else {
+        rolePill.className = 'login-role-pill is-invalid';
+        rolePill.innerHTML = `<span>Requires an <span class="mono">@${esc(domain)}</span> email</span><span class="badge badge-warn">Restricted</span>`;
+      }
     }
-  } else if (state.tab === 'new-set') {
-    renderNewSetView();
-  } else if (state.tab === 'quotas') {
-    renderQuotasView();
-  } else if (state.tab === 'devices-export') {
-    renderDevicesAndExportView();
+
+    const needsPwd = kind === 'admin' || (state.loginMode === 'admin' && !raw) || state.workspacePasswordRequired;
+    if (pwdWrap) pwdWrap.hidden = !needsPwd;
+    if (pwdInp) {
+      pwdInp.required = Boolean(needsPwd);
+      const pwdLabel = pwdWrap?.querySelector('label');
+      if (pwdLabel) pwdLabel.textContent = kind === 'admin' || state.loginMode === 'admin' ? 'Admin Password' : 'Workspace Passcode';
+      pwdInp.placeholder = kind === 'admin' || state.loginMode === 'admin' ? 'Enter admin password' : 'Enter workspace passcode';
+    }
+    if (nameWrap) nameWrap.hidden = kind !== 'employee';
+    if (nameInp && kind === 'employee' && !nameInp.value) {
+      nameInp.placeholder = deriveDisplayNameFromEmail(raw);
+    }
+    if (submitBtn) {
+      submitBtn.textContent = kind === 'admin' ? 'Sign In to Admin Dashboard' : (kind === 'employee' ? 'Open Employee Workspace' : 'Continue to Workspace');
+    }
+  };
+
+  syncRoleHint();
+  emailInp?.addEventListener('input', () => {
+    if (errBox) errBox.hidden = true;
+    syncRoleHint();
+  });
+
+  document.getElementById('btn-login-mode-workspace')?.addEventListener('click', () => {
+    state.loginMode = 'workspace';
+    renderWorkspaceLoginPage();
+    document.getElementById('login-email')?.focus();
+  });
+
+  document.getElementById('btn-login-mode-admin')?.addEventListener('click', () => {
+    state.loginMode = 'admin';
+    renderWorkspaceLoginPage();
+    const p = document.getElementById('login-password');
+    if (p) p.focus();
+  });
+
+  document.getElementById('form-workspace-login')?.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    if (errBox) errBox.hidden = true;
+
+    const email = (emailInp?.value || '').trim().toLowerCase();
+    const password = pwdInp?.value || '';
+    const displayName = (nameInp?.value || '').trim();
+    const restore = setButtonLoading(submitBtn, 'Signing In…');
+
+    try {
+      const res = await loginWorkspace(email, password, {
+        displayName,
+        workspaceDomain: domain
+      });
+      if (!res.ok) {
+        restore();
+        if (errBox) {
+          errBox.textContent = res.error || 'Unable to sign in.';
+          errBox.hidden = false;
+        }
+        return;
+      }
+
+      state.adminAuth = {
+        authenticated: true,
+        role: res.role,
+        email: res.email,
+        displayName: res.displayName,
+        mode: res.mode
+      };
+      state.adminPreviewAsCollector = false;
+      state.activeSetId = null;
+
+      if (res.role === 'admin') {
+        if (!state.meta?.activeReviewerId || state.meta.activeReviewerId === 'Reviewer-1') {
+          await db.setMetaKey('activeReviewerId', `Admin (${res.email})`);
+          await refreshData();
+        }
+        state.tab = 'dashboard';
+        showToast(`Signed in as Admin (${res.email}).`, 'pass');
+        render();
+        if (navigator.onLine) {
+          await pullFromSupabaseAndHydrate({ silent: true });
+        }
+      } else {
+        const resolvedName = res.displayName || deriveDisplayNameFromEmail(res.email);
+        await db.setMetaKey('activeCollectorEmail', res.email);
+        await db.setMetaKey('activeCollectorId', resolvedName);
+        await refreshData();
+        state.tab = 'capture';
+        showToast(`Signed in as ${resolvedName} (${res.email}).`, 'pass');
+        render();
+        if (navigator.onLine) {
+          hydrateMissingRemoteThumbnails(state.images);
+        }
+      }
+    } catch (err) {
+      restore();
+      if (errBox) {
+        errBox.textContent = err?.message || 'Sign-in failed.';
+        errBox.hidden = false;
+      }
+    }
+  });
+}
+
+function render() {
+  state.renderSeq = (state.renderSeq || 0) + 1;
+  renderAppChrome();
+  clearReviewObjectUrls();
+
+  if (!isWorkspaceAuthenticated(state.adminAuth)) {
+    updatePreflightBanner();
+    renderWorkspaceLoginPage();
+    renderGlobalActivityBars();
+    return;
   }
+
+  const role = getRole();
+  updatePreflightBanner();
+
+  if (role === 'collector') {
+    if (state.tab === 'capture') {
+      renderCollectorCaptureView();
+    } else if (state.tab === 'sets') {
+      if (state.activeSetId && state.sets.some((s) => s.setId === state.activeSetId)) {
+        renderCollectorSetWorkspace(state.activeSetId);
+      } else {
+        state.activeSetId = null;
+        renderCollectorSetsList();
+      }
+    } else if (state.tab === 'guide') {
+      renderCollectorGuideAndPhoneView();
+    } else {
+      state.tab = 'capture';
+      renderCollectorCaptureView();
+    }
+  } else {
+    if (state.tab === 'dashboard') {
+      renderAdminDashboardView();
+    } else if (state.tab === 'sets') {
+      if (state.activeSetId && state.sets.some((s) => s.setId === state.activeSetId)) {
+        renderAdminSetWorkspace(state.activeSetId);
+      } else {
+        state.activeSetId = null;
+        renderSetsList();
+      }
+    } else if (state.tab === 'quotas') {
+      renderQuotasView();
+    } else if (state.tab === 'devices-export') {
+      renderDevicesAndExportView();
+    } else {
+      state.tab = 'dashboard';
+      renderAdminDashboardView();
+    }
+  }
+
+  renderGlobalActivityBars();
 }
 
 /* ============================================================================
@@ -342,11 +783,15 @@ function render() {
  * ========================================================================== */
 let qaRetryInFlight = false;
 
-async function syncSessionUploadState(sessionRecord, { uploadOriginals = true } = {}) {
+async function syncSessionUploadState(sessionRecord, { uploadOriginals = true, showGlobalProgress = false } = {}) {
   const nowIso = new Date().toISOString();
   const sessionId = sessionRecord?.id;
   const setIds = Array.isArray(sessionRecord?.setIds) ? sessionRecord.setIds : [];
   const setIdSet = new Set(setIds);
+  const ident = getSignedInIdentity();
+  const submitterEmail = sessionRecord?.collectorEmail || ident.email || null;
+  const submitterName = sessionRecord?.collectorId || ident.name || 'Collector-1';
+  const clientLabel = sessionRecord?.clientDevice || getCaptureClientLabel();
 
   // Stamp non-superseded session images as submitted for QA (preserve human QA workflow)
   const localImgsById = new Map(state.images.map((i) => [i.id, i]));
@@ -354,12 +799,29 @@ async function syncSessionUploadState(sessionRecord, { uploadOriginals = true } 
   const stampedSessionImgs = sessionImgs.map((img) => ({
     ...img,
     sessionId,
+    uploadedByEmail: img.uploadedByEmail || submitterEmail,
+    uploadedByName: img.uploadedByName || submitterName,
     submittedForQaAt: img.submittedForQaAt || nowIso,
-    qaStatus: img.qaStatus || img.qcStatus === 'Pass' ? (img.qaStatus || 'Awaiting QA') : 'Awaiting QA'
+    qaStatus: img.qaStatus || (img.qcStatus === 'Pass' ? 'Awaiting QA' : 'Awaiting QA')
   }));
   if (stampedSessionImgs.length > 0) {
     await db.updateImagesBatch(stampedSessionImgs);
     for (const u of stampedSessionImgs) localImgsById.set(u.id, u);
+  }
+
+  // Stamp sets with submitter and device attribution when missing
+  for (const s of state.sets) {
+    if (!setIdSet.has(s.setId)) continue;
+    const devLabel = s.deviceLabel || getDeviceDisplayLabel(s.deviceId || sessionRecord?.deviceId);
+    const updatedSet = {
+      ...s,
+      submittedByEmail: s.submittedByEmail || s.createdByEmail || submitterEmail,
+      submittedByName: s.submittedByName || s.createdByName || submitterName,
+      deviceLabel: devLabel,
+      submittedFromClient: s.submittedFromClient || clientLabel,
+      updatedAt: nowIso
+    };
+    await db.updateSet(updatedSet);
   }
 
   const updateMetaSessionAndQueue = async (patch, queueAction) => {
@@ -401,6 +863,15 @@ async function syncSessionUploadState(sessionRecord, { uploadOriginals = true } 
     optimHistory.unshift({ ...sessionRecord, uploadedForQa: true, uploadedForQaAt: nowIso, uploadStatus: 'Uploaded for QA' });
   }
 
+  if (showGlobalProgress) {
+    startGlobalLoading({
+      kind: 'upload',
+      title: 'Syncing Collection Session',
+      detail: `Preparing ${stampedSessionImgs.length} photo(s)…`,
+      total: Math.max(1, stampedSessionImgs.length)
+    });
+  }
+
   try {
     const rawMap = uploadOriginals && stampedSessionImgs.length > 0
       ? await db.getRawFilesMap(stampedSessionImgs.map((i) => i.id))
@@ -423,10 +894,22 @@ async function syncSessionUploadState(sessionRecord, { uploadOriginals = true } 
       conflicts: state.conflicts,
       sessionHistory: optimHistory.slice(0, 50),
       rawBuffersByImageId: rawMap,
+      thumbnailsByImageId: state.thumbnails,
       uploadOriginals,
+      uploadThumbnails: uploadOriginals,
       uploadConsents: uploadOriginals,
       onlySetIds: setIds.length > 0 ? setIds : null,
-      strictStorage: Boolean(uploadOriginals && rawMap.size > 0)
+      strictStorage: Boolean(uploadOriginals && rawMap.size > 0),
+      onProgress: ({ phase, current, total, phaseCurrent, phaseTotal, label }) => {
+        const msg = phase === 'originals'
+          ? `Uploading original ${phaseCurrent}/${phaseTotal}: ${label}`
+          : (phase === 'thumbnails'
+            ? `Uploading preview ${phaseCurrent}/${phaseTotal}`
+            : (phase === 'consents'
+              ? `Uploading consent ${phaseCurrent}/${phaseTotal}`
+              : label));
+        updateGlobalLoading({ current, total, detail: msg });
+      }
     });
 
     // Save storagePath back into local IndexedDB image & consent records
@@ -471,6 +954,8 @@ async function syncSessionUploadState(sessionRecord, { uploadOriginals = true } 
       uploadError: err?.message || 'Upload error'
     }, 'enqueue');
     return { ok: false, queued: true, reason: err?.message || 'Upload failed' };
+  } finally {
+    if (showGlobalProgress) finishGlobalLoading();
   }
 }
 
@@ -588,8 +1073,17 @@ async function retryPendingQaUploads({ silent = false } = {}) {
   qaRetryInFlight = true;
   let uploadedCount = 0;
   let deletedCount = 0;
+  const totalQueued = pendingSessions.length + pendingSets.length;
+  startGlobalLoading({
+    kind: 'upload',
+    title: 'Syncing Queued Uploads',
+    detail: `Syncing ${totalQueued} queued item(s)…`,
+    total: Math.max(1, totalQueued)
+  });
+
   try {
     if (pendingDeletes.length > 0) {
+      updateGlobalLoading({ detail: `Removing ${pendingDeletes.length} deleted photo(s) from cloud…` });
       try {
         const delDescs = pendingDeletes.map((d) => (typeof d === 'string' ? { id: d } : d));
         const delRes = await deleteImagesFromSupabase({
@@ -611,7 +1105,10 @@ async function retryPendingQaUploads({ silent = false } = {}) {
     }
 
     const historyById = new Map((state.meta?.sessionHistory || []).map((s) => [s.id, s]));
+    let itemIdx = 0;
     for (const sid of pendingSessions) {
+      itemIdx++;
+      updateGlobalLoading({ current: itemIdx, total: Math.max(1, totalQueued), detail: `Uploading session ${itemIdx}/${totalQueued}…` });
       const sess = historyById.get(sid);
       if (!sess) {
         const cur = new Set(state.meta?.pendingQaUploadSessionIds || []);
@@ -620,11 +1117,13 @@ async function retryPendingQaUploads({ silent = false } = {}) {
         await refreshData();
         continue;
       }
-      const res = await syncSessionUploadState(sess, { uploadOriginals: true });
+      const res = await syncSessionUploadState(sess, { uploadOriginals: true, showGlobalProgress: false });
       if (res.ok) uploadedCount++;
     }
     for (const setId of pendingSets) {
-      const res = await submitSetForQa(setId, { silent: true });
+      itemIdx++;
+      updateGlobalLoading({ current: itemIdx, total: Math.max(1, totalQueued), detail: `Uploading ${setId}…` });
+      const res = await submitSetForQa(setId, { silent: true, manageGlobalLoading: false });
       if (res.ok) uploadedCount++;
     }
     if (uploadedCount > 0 || deletedCount > 0) {
@@ -638,6 +1137,7 @@ async function retryPendingQaUploads({ silent = false } = {}) {
     }
   } finally {
     qaRetryInFlight = false;
+    finishGlobalLoading();
   }
 }
 
@@ -655,6 +1155,19 @@ function arrayBufferToJpegDataUrl(buf) {
   }
 }
 
+function thumbPlaceholderHtml(img, fallbackLabel = 'JPG') {
+  if (!img) return `<span>${esc(fallbackLabel)}</span>`;
+  if (img.exif?.format === 'HEIC') return `<span>HEIC</span>`;
+  if (state.cloudThumbFailed.has(img.id)) {
+    return `<span style="font-size:0.68rem; color:#FCA5A5; text-align:center; padding:4px;">Preview unavailable<br>Tap to retry</span>`;
+  }
+  const hasSupa = Boolean(state.meta?.supabaseConfig?.url && state.meta?.supabaseConfig?.anonKey);
+  if (img.storagePath || hasSupa) {
+    return `<div class="skeleton-shimmer"><span class="spinner spinner-sm" aria-hidden="true"></span><span>Loading…</span></div>`;
+  }
+  return `<span>${esc(img.exif?.format || fallbackLabel)}</span>`;
+}
+
 function patchCloudThumbDomSlots(imgId, thumbUrl) {
   if (typeof document === 'undefined' || !thumbUrl) return;
   document.querySelectorAll(`[data-cloud-thumb-slot="${CSS.escape(imgId)}"]`).forEach((slot) => {
@@ -662,8 +1175,18 @@ function patchCloudThumbDomSlots(imgId, thumbUrl) {
     if (existingImg) {
       existingImg.src = thumbUrl;
     } else {
-      slot.innerHTML = `<img src="${thumbUrl}" alt="Uploaded preview">`;
+      const overlay = slot.querySelector('[data-ai-card-overlay]');
+      const overlayHtml = overlay ? overlay.outerHTML : '';
+      slot.innerHTML = `<img src="${thumbUrl}" alt="Uploaded preview">${overlayHtml}`;
     }
+  });
+}
+
+function patchCloudThumbFailedDomSlots(imgId) {
+  if (typeof document === 'undefined') return;
+  document.querySelectorAll(`[data-cloud-thumb-slot="${CSS.escape(imgId)}"]`).forEach((slot) => {
+    if (slot.querySelector('img')) return;
+    slot.innerHTML = `<span style="font-size:0.68rem; color:#FCA5A5; text-align:center; padding:4px;">Preview unavailable<br>Tap to retry</span>`;
   });
 }
 
@@ -756,9 +1279,11 @@ async function hydrateMissingRemoteThumbnails(imagesToLoad = state.images) {
         const origBuf = await ensureLocalOriginalBuffer(img);
         if (!origBuf) {
           state.cloudThumbFailed.add(img.id);
+          patchCloudThumbFailedDomSlots(img.id);
         }
       } catch {
         state.cloudThumbFailed.add(img.id);
+        patchCloudThumbFailedDomSlots(img.id);
       } finally {
         state.cloudThumbLoading.delete(img.id);
       }
@@ -774,11 +1299,17 @@ async function pullFromSupabaseAndHydrate({ silent = false } = {}) {
     if (!silent) showToast('Supabase credentials are not configured.', 'warn');
     return null;
   }
+  startGlobalLoading({
+    kind: 'sync',
+    title: 'Syncing Cloud Workspace',
+    detail: 'Connecting to Supabase…'
+  });
   try {
     const pendingDeletes = Array.isArray(state.meta?.pendingCloudDeleteImages)
       ? [...state.meta.pendingCloudDeleteImages]
       : [];
     if (pendingDeletes.length > 0 && (typeof navigator === 'undefined' || navigator.onLine)) {
+      updateGlobalLoading({ detail: `Applying ${pendingDeletes.length} pending deletion(s)…` });
       try {
         const delDescs = pendingDeletes.map((d) => (typeof d === 'string' ? { id: d } : d));
         const delRes = await deleteImagesFromSupabase({
@@ -796,11 +1327,13 @@ async function pullFromSupabaseAndHydrate({ silent = false } = {}) {
         // db.applySupabasePull still filters out any pendingCloudDeleteImages tombstones locally
       }
     }
+    updateGlobalLoading({ detail: 'Downloading latest Sets, photos & QA decisions…' });
     const pulled = await pullWorkspaceFromSupabase({
       url: c.url,
       anonKey: c.anonKey,
       workspaceId: c.workspaceId || 'default'
     });
+    updateGlobalLoading({ detail: `Saving ${pulled.sets.length} Set(s) & ${pulled.images.length} photo(s)…` });
     await db.applySupabasePull(pulled);
     state.cloudThumbFailed.clear();
     await refreshData();
@@ -813,10 +1346,12 @@ async function pullFromSupabaseAndHydrate({ silent = false } = {}) {
   } catch (err) {
     if (!silent) showToast(`Cloud pull failed: ${err.message}`, 'danger', 4500);
     return null;
+  } finally {
+    finishGlobalLoading();
   }
 }
 
-async function submitSetForQa(setId, { silent = false } = {}) {
+async function submitSetForQa(setId, { silent = false, manageGlobalLoading = true } = {}) {
   const freshMeta = await db.getMeta();
   const set = (await db.getSet(setId)) || state.sets.find((s) => s.setId === setId);
   if (!set) return { ok: false, reason: 'Set not found.' };
@@ -835,6 +1370,12 @@ async function submitSetForQa(setId, { silent = false } = {}) {
 
   state.submittingSetId = setId;
   const nowIso = new Date().toISOString();
+  const ident = getSignedInIdentity();
+  const submitterEmail = set.submittedByEmail || set.createdByEmail || ident.email || null;
+  const submitterName = set.submittedByName || set.createdByName || ident.name || 'Collector-1';
+  const devLabel = set.deviceLabel || getDeviceDisplayLabel(set.deviceId);
+  const clientLabel = set.submittedFromClient || getCaptureClientLabel();
+
   const namedById = new Map(workflow.validation.computedNames.map((it) => [it.imageId, it]));
   const updatedImgs = setImages.map((img) => {
     const named = namedById.get(img.id);
@@ -843,6 +1384,8 @@ async function submitSetForQa(setId, { silent = false } = {}) {
       ...img,
       deliveryFileName: named.fileName,
       deliveryRelativePath: named.relativePath,
+      uploadedByEmail: img.uploadedByEmail || submitterEmail,
+      uploadedByName: img.uploadedByName || submitterName,
       submittedForQaAt: img.submittedForQaAt || nowIso,
       qaStatus: img.qaStatus || 'Awaiting QA'
     };
@@ -855,6 +1398,10 @@ async function submitSetForQa(setId, { silent = false } = {}) {
     const curSet = (await db.getSet(setId)) || set;
     await db.updateSet({
       ...curSet,
+      submittedByEmail: curSet.submittedByEmail || curSet.createdByEmail || submitterEmail,
+      submittedByName: curSet.submittedByName || curSet.createdByName || submitterName,
+      deviceLabel: curSet.deviceLabel || devLabel,
+      submittedFromClient: curSet.submittedFromClient || clientLabel,
       submissionStatus: statusLabel,
       ...extra,
       updatedAt: new Date().toISOString()
@@ -866,6 +1413,16 @@ async function submitSetForQa(setId, { silent = false } = {}) {
     await db.setMetaKey('pendingQaUploadSetIds', Array.from(q));
     await refreshData();
   };
+
+  if (manageGlobalLoading) {
+    startGlobalLoading({
+      kind: 'upload',
+      title: `Submitting ${workflow.folderName || set.setId}`,
+      detail: 'Preparing original photos…',
+      current: 0,
+      total: Math.max(1, updatedImgs.length)
+    });
+  }
 
   try {
     const supaCfg = freshMeta.supabaseConfig || {};
@@ -904,7 +1461,18 @@ async function submitSetForQa(setId, { silent = false } = {}) {
       devices: state.devices,
       allocations: state.allocations,
       sets: state.sets.map((s) => (
-        s.setId === setId ? { ...s, submissionStatus: 'Submitted for QA', submittedForQaAt: nowIso, lastUploadError: null } : s
+        s.setId === setId
+          ? {
+            ...s,
+            submittedByEmail: s.submittedByEmail || s.createdByEmail || submitterEmail,
+            submittedByName: s.submittedByName || s.createdByName || submitterName,
+            deviceLabel: s.deviceLabel || devLabel,
+            submittedFromClient: s.submittedFromClient || clientLabel,
+            submissionStatus: 'Submitted for QA',
+            submittedForQaAt: nowIso,
+            lastUploadError: null
+          }
+          : s
       )),
       images: state.images.map((im) => updatedImgs.find((u) => u.id === im.id) || im),
       consents: state.consents,
@@ -915,7 +1483,18 @@ async function submitSetForQa(setId, { silent = false } = {}) {
       uploadThumbnails: true,
       uploadConsents: true,
       onlySetIds: [setId],
-      strictStorage: true
+      strictStorage: true,
+      onProgress: ({ phase, current, total, phaseCurrent, phaseTotal, label }) => {
+        if (!manageGlobalLoading) return;
+        const msg = phase === 'originals'
+          ? `Uploading original ${phaseCurrent}/${phaseTotal}: ${label}`
+          : (phase === 'thumbnails'
+            ? `Uploading preview ${phaseCurrent}/${phaseTotal}`
+            : (phase === 'consents'
+              ? `Uploading consent ${phaseCurrent}/${phaseTotal}`
+              : label));
+        updateGlobalLoading({ current, total, detail: msg });
+      }
     });
 
     const imgsWithPaths = updatedImgs.map((im) => ({
@@ -957,6 +1536,7 @@ async function submitSetForQa(setId, { silent = false } = {}) {
     return { ok: false, queued: true, reason: err?.message || 'Upload error' };
   } finally {
     state.submittingSetId = null;
+    if (manageGlobalLoading) finishGlobalLoading();
   }
 }
 
@@ -1004,7 +1584,7 @@ async function applyAdminQaAction(set, img, qaStatus, reshootReason = '') {
 
 async function openFullImagePreviewModal(set, img) {
   if (!img) return;
-  const isAdmin = Boolean(state.adminAuth?.authenticated);
+  const isAdmin = getRole() === 'admin';
   const folderName = set ? computeSetFolderName(set) : img.setId;
   const cachedThumb = state.thumbnails.get(img.id) || '';
   state.lightboxZoom = 1;
@@ -1030,9 +1610,13 @@ async function openFullImagePreviewModal(set, img) {
     </div>
 
     <div id="lb-stage" class="lightbox-stage">
+      <div id="lb-loading-pill" class="lightbox-loading-pill">
+        <span class="spinner spinner-sm" aria-hidden="true"></span>
+        <span>Loading full resolution…</span>
+      </div>
       ${cachedThumb
         ? `<img id="lb-img" src="${cachedThumb}" alt="${esc(img.originalFileName)}">`
-        : `<div id="lb-loading" style="color:#94A3B8; font-size:0.86rem;">Downloading original image from Supabase Storage…</div>`
+        : `<div id="lb-loading" class="loupe-loading-state"><span class="spinner spinner-lg" aria-hidden="true"></span><span>Downloading original photo…</span></div>`
       }
     </div>
 
@@ -1049,8 +1633,8 @@ async function openFullImagePreviewModal(set, img) {
 
       <div class="row-gap">
         <button id="btn-lb-download" class="btn btn-secondary btn-sm" type="button">Download Raw .JPG</button>
-        <button id="btn-lb-loupe" class="btn btn-secondary btn-sm" type="button">Open in Split Loupe</button>
         ${isAdmin ? `
+          <button id="btn-lb-loupe" class="btn btn-secondary btn-sm" type="button">Open in Split Loupe</button>
           <button id="btn-lb-approve" class="btn btn-pass btn-sm" type="button">Approve QA</button>
           <button id="btn-lb-hold" class="btn btn-warn btn-sm" type="button">Hold</button>
           <button id="btn-lb-reshoot" class="btn btn-danger btn-sm" type="button">Request Reshoot</button>
@@ -1081,37 +1665,56 @@ async function openFullImagePreviewModal(set, img) {
     state.activeSetId = set ? set.setId : img.setId;
     state.reviewPane.expanded = true;
     state.reviewPane.rightId = img.id;
-    document.querySelectorAll('.nav-item').forEach((n) => n.classList.toggle('active', n.dataset.tab === 'sets'));
     render();
   });
 
-  document.getElementById('btn-lb-download')?.addEventListener('click', async () => {
-    const rawBuf = await ensureLocalOriginalBuffer(img);
-    if (rawBuf) {
-      triggerDownload(rawBuf, img.deliveryFileName || img.originalFileName || `${img.id}.jpg`, 'image/jpeg');
-    } else {
-      showToast('Original binary unavailable.', 'warn');
+  document.getElementById('btn-lb-download')?.addEventListener('click', async (e) => {
+    const restore = setButtonLoading(e.currentTarget, 'Preparing…');
+    try {
+      const rawBuf = await ensureLocalOriginalBuffer(img);
+      if (rawBuf) {
+        triggerDownload(rawBuf, img.deliveryFileName || img.originalFileName || `${img.id}.jpg`, 'image/jpeg');
+      } else {
+        showToast('Original binary unavailable.', 'warn');
+      }
+    } finally {
+      restore();
     }
   });
 
-  document.getElementById('btn-lb-approve')?.addEventListener('click', async () => {
-    await applyAdminQaAction(set, img, 'Internally Approved');
-    closeModal();
-    showToast('Approved for QA & synced.', 'pass');
-    render();
+  document.getElementById('btn-lb-approve')?.addEventListener('click', async (e) => {
+    const restore = setButtonLoading(e.currentTarget, 'Saving…');
+    try {
+      await applyAdminQaAction(set, img, 'Internally Approved');
+      closeModal();
+      showToast('Approved for QA & synced.', 'pass');
+      render();
+    } finally {
+      restore();
+    }
   });
-  document.getElementById('btn-lb-hold')?.addEventListener('click', async () => {
-    await applyAdminQaAction(set, img, 'Hold - Review');
-    closeModal();
-    showToast('Marked Hold - Review & synced.', 'warn');
-    render();
+  document.getElementById('btn-lb-hold')?.addEventListener('click', async (e) => {
+    const restore = setButtonLoading(e.currentTarget, 'Saving…');
+    try {
+      await applyAdminQaAction(set, img, 'Hold - Review');
+      closeModal();
+      showToast('Marked Hold - Review & synced.', 'warn');
+      render();
+    } finally {
+      restore();
+    }
   });
-  document.getElementById('btn-lb-reshoot')?.addEventListener('click', async () => {
+  document.getElementById('btn-lb-reshoot')?.addEventListener('click', async (e) => {
     const reason = prompt('Reshoot reason for collector:') || 'Reshoot requested by Admin';
-    await applyAdminQaAction(set, img, 'Needs Reshoot', reason);
-    closeModal();
-    showToast('Reshoot requested & synced.', 'warn');
-    render();
+    const restore = setButtonLoading(e.currentTarget, 'Saving…');
+    try {
+      await applyAdminQaAction(set, img, 'Needs Reshoot', reason);
+      closeModal();
+      showToast('Reshoot requested & synced.', 'warn');
+      render();
+    } finally {
+      restore();
+    }
   });
 
   // Load full-resolution untouched image in background cleanly
@@ -1123,10 +1726,13 @@ async function openFullImagePreviewModal(set, img) {
     if (stage) {
       stage.innerHTML = `<img id="lb-img" src="${objUrl}" alt="${esc(img.originalFileName)}">`;
     }
-  } else if (!cachedThumb && !modalBackdrop.classList.contains('hidden')) {
-    const stage = document.getElementById('lb-stage');
-    if (stage) {
-      stage.innerHTML = `<div style="color:#FCA5A5; font-size:0.86rem;">Image binary not found in Supabase Storage or local cache.</div>`;
+  } else if (!modalBackdrop.classList.contains('hidden')) {
+    document.getElementById('lb-loading-pill')?.remove();
+    if (!cachedThumb) {
+      const stage = document.getElementById('lb-stage');
+      if (stage) {
+        stage.innerHTML = `<div style="color:#FCA5A5; font-size:0.86rem;">Image binary not found in Supabase Storage or local cache.</div>`;
+      }
     }
   }
 }
@@ -1137,8 +1743,8 @@ function openAdminLoginModal() {
       <div class="row-gap">
         <aces-logo size="42" animate="none" wordmark="hide" label="ACES Intelligence"></aces-logo>
         <div>
-          <h2 class="section-title">Admin QA Sign-In</h2>
-          <p class="section-subtitle">Inspect uploaded collector phone photos, review consent PNGs &amp; export client packages</p>
+          <h2 class="section-title">Switch Workspace Account</h2>
+          <p class="section-subtitle">Sign in as <span class="mono">${esc(ADMIN_EMAIL)}</span> or an employee <span class="mono">@${esc(state.workspaceDomain)}</span> email</p>
         </div>
       </div>
       <button id="btn-close-modal" class="btn btn-ghost btn-sm" type="button">Close</button>
@@ -1148,16 +1754,16 @@ function openAdminLoginModal() {
 
     <form id="form-admin-login" class="stack-md">
       <div>
-        <label class="field-label" for="inp-admin-email">Admin Email</label>
-        <input id="inp-admin-email" class="input" type="email" autocomplete="username" required placeholder="admin@acesintelligence.xyz" value="admin@acesintelligence.xyz">
+        <label class="field-label" for="inp-admin-email">Workspace Email</label>
+        <input id="inp-admin-email" class="input" type="email" autocomplete="username" required placeholder="${esc(ADMIN_EMAIL)}" value="${esc(ADMIN_EMAIL)}">
       </div>
       <div>
-        <label class="field-label" for="inp-admin-password">Password</label>
-        <input id="inp-admin-password" class="input" type="password" autocomplete="current-password" required placeholder="Enter admin password">
+        <label class="field-label" for="inp-admin-password">Password / Passcode</label>
+        <input id="inp-admin-password" class="input" type="password" autocomplete="current-password" placeholder="Enter admin password (required for Admin)">
       </div>
       <div class="row-gap" style="justify-content:flex-end;">
         <button id="btn-cancel-admin-login" class="btn btn-secondary" type="button">Cancel</button>
-        <button id="btn-submit-admin-login" class="btn btn-primary" type="submit">Sign In as Admin</button>
+        <button id="btn-submit-admin-login" class="btn btn-primary" type="submit">Sign In</button>
       </div>
     </form>
   `);
@@ -1173,17 +1779,11 @@ function openAdminLoginModal() {
     const password = document.getElementById('inp-admin-password').value;
 
     if (errBox) errBox.hidden = true;
-    if (submitBtn) {
-      submitBtn.disabled = true;
-      submitBtn.textContent = 'Signing In…';
-    }
+    const restore = setButtonLoading(submitBtn, 'Signing In…');
 
-    const res = await loginAdmin(email, password);
+    const res = await loginWorkspace(email, password, { workspaceDomain: state.workspaceDomain });
     if (!res.ok) {
-      if (submitBtn) {
-        submitBtn.disabled = false;
-        submitBtn.textContent = 'Sign In as Admin';
-      }
+      restore();
       if (errBox) {
         errBox.textContent = res.error || 'Invalid credentials.';
         errBox.hidden = false;
@@ -1191,16 +1791,34 @@ function openAdminLoginModal() {
       return;
     }
 
-    state.adminAuth = { authenticated: true, role: 'admin', email: res.email, mode: res.mode };
-    updateAdminHeaderUi();
-    if (!state.meta?.activeReviewerId || state.meta.activeReviewerId === 'Reviewer-1') {
-      await db.setMetaKey('activeReviewerId', `Admin (${res.email})`);
+    state.adminAuth = {
+      authenticated: true,
+      role: res.role,
+      email: res.email,
+      displayName: res.displayName,
+      mode: res.mode
+    };
+    state.adminPreviewAsCollector = false;
+    state.activeSetId = null;
+
+    if (res.role === 'admin') {
+      if (!state.meta?.activeReviewerId || state.meta.activeReviewerId === 'Reviewer-1') {
+        await db.setMetaKey('activeReviewerId', `Admin (${res.email})`);
+        await refreshData();
+      }
+      closeModal();
+      showToast(`Signed in as Admin (${res.email}). Syncing cloud uploads…`, 'pass');
+      setActiveTab('dashboard');
+      await pullFromSupabaseAndHydrate({ silent: true });
+    } else {
+      const resolvedName = res.displayName || deriveDisplayNameFromEmail(res.email);
+      await db.setMetaKey('activeCollectorEmail', res.email);
+      await db.setMetaKey('activeCollectorId', resolvedName);
       await refreshData();
+      closeModal();
+      showToast(`Signed in as ${resolvedName} (${res.email}).`, 'pass');
+      setActiveTab('capture');
     }
-    closeModal();
-    showToast(`Signed in as Admin (${res.email}). Syncing cloud uploads…`, 'pass');
-    await pullFromSupabaseAndHydrate({ silent: true });
-    setActiveTab('dashboard');
   });
 }
 
@@ -1209,14 +1827,14 @@ function openAdminAccountModal() {
     <div class="section-header">
       <div>
         <h2 class="section-title">Admin Session Active</h2>
-        <p class="section-subtitle">Signed in as <strong class="mono">${esc(state.adminAuth?.email || 'admin@acesintelligence.xyz')}</strong> (${esc(state.adminAuth?.mode || 'server')})</p>
+        <p class="section-subtitle">Signed in as <strong class="mono">${esc(state.adminAuth?.email || ADMIN_EMAIL)}</strong> (${esc(state.adminAuth?.mode || 'server')})</p>
       </div>
       <button id="btn-close-modal" class="btn btn-ghost btn-sm" type="button">Close</button>
     </div>
 
     <div class="stack-sm">
       <div style="padding:11px 12px; border-radius:10px; background:var(--pass-soft); color:var(--pass); font-size:0.82rem; font-weight:600;">
-        Full access unlocked: Admin Cloud Image Gallery, QA Sign-Off, Coordinator Ranges, Client Exports &amp; Supabase Sync.
+        Full access unlocked: Admin Cloud Image Gallery, Submissions &amp; Devices Ledger, QA Sign-Off, Client Exports &amp; Supabase Sync.
       </div>
       <div class="row-gap" style="justify-content:flex-end; margin-top:8px;">
         <button id="btn-admin-pull-now" class="btn btn-secondary" type="button">Pull Cloud Uploads Now</button>
@@ -1230,18 +1848,92 @@ function openAdminAccountModal() {
     closeModal();
     await pullFromSupabaseAndHydrate({ silent: false });
   });
-  document.getElementById('btn-admin-logout')?.addEventListener('click', async () => {
-    state.adminAuth = await logoutAdmin();
-    updateAdminHeaderUi();
-    closeModal();
-    showToast('Signed out to Collector Mode.', 'info');
-    render();
+  document.getElementById('btn-admin-logout')?.addEventListener('click', async (e) => {
+    const restore = setButtonLoading(e.currentTarget, 'Signing Out…');
+    try {
+      state.adminAuth = await logoutAdmin();
+      state.adminPreviewAsCollector = false;
+      state.activeSetId = null;
+      closeModal();
+      showToast('Signed out to Workspace Login.', 'info');
+      render();
+    } finally {
+      restore();
+    }
   });
 }
 
-async function runGeminiCheckOnImage(set, img, { silent = false } = {}) {
+function openEmployeeAccountModal() {
+  const ident = getSignedInIdentity();
+  const activeDev = getDeviceDisplayLabel(state.meta?.defaultDeviceId || state.newSetDraft.deviceId || state.devices[0]?.deviceId);
+  const myEmail = ident.email || state.adminAuth?.email || '';
+  const mySetCount = state.sets.filter(
+    (s) => !myEmail || (s.submittedByEmail || s.createdByEmail || '').toLowerCase() === myEmail.toLowerCase()
+  ).length;
+
+  openModal(`
+    <div class="section-header">
+      <div>
+        <h2 class="section-title">Employee Workspace Account</h2>
+        <p class="section-subtitle"><strong class="mono">${esc(myEmail)}</strong> (${esc(state.adminAuth?.mode || 'workspace')})</p>
+      </div>
+      <button id="btn-close-modal" class="btn btn-ghost btn-sm" type="button">Close</button>
+    </div>
+
+    <div class="stack-sm">
+      <div style="padding:11px 12px; border-radius:10px; background:var(--accent-soft); border:1px solid #BFDBFE; font-size:0.82rem; color:#1E3A8A;">
+        <div><strong>Signed-in Collector:</strong> ${esc(ident.name)} (<span class="mono">${esc(myEmail)}</span>)</div>
+        <div style="margin-top:4px;"><strong>Active Smartphone:</strong> ${esc(activeDev)}</div>
+        <div style="margin-top:4px;"><strong>Attributed Sets:</strong> ${mySetCount} Set(s) on this workspace</div>
+      </div>
+      <div class="row-gap" style="justify-content:flex-end; margin-top:8px;">
+        <button id="btn-emp-open-profile" class="btn btn-secondary" type="button">Edit Profile &amp; Device</button>
+        <button id="btn-emp-logout" class="btn btn-danger" type="button">Sign Out</button>
+      </div>
+    </div>
+  `);
+
+  document.getElementById('btn-close-modal')?.addEventListener('click', closeModal);
+  document.getElementById('btn-emp-open-profile')?.addEventListener('click', () => {
+    closeModal();
+    openSettingsModal();
+  });
+  document.getElementById('btn-emp-logout')?.addEventListener('click', async (e) => {
+    const restore = setButtonLoading(e.currentTarget, 'Signing Out…');
+    try {
+      state.adminAuth = await logoutAdmin();
+      state.adminPreviewAsCollector = false;
+      state.activeSetId = null;
+      closeModal();
+      showToast('Signed out to Workspace Login.', 'info');
+      render();
+    } finally {
+      restore();
+    }
+  });
+}
+
+async function runGeminiCheckOnImage(
+  set,
+  img,
+  { silent = false, insideBatch = false, preserveUserSlotTag = false } = {}
+) {
   if (!img) return { ok: false, error: 'Image missing.' };
-  state.aiBusy = true;
+  const fileLabel = img.originalFileName || img.id;
+  if (!insideBatch) {
+    state.aiBusy = true;
+    startAiProgress({
+      title: 'Gemini AI Checking Photo',
+      detail: fileLabel,
+      total: 1,
+      current: 1,
+      phase: 'Preparing preview…',
+      imageIds: [img.id]
+    });
+  } else {
+    updateAiProgress({ activeImageId: img.id, detail: fileLabel, phase: 'Preparing preview…' });
+  }
+
   try {
     const buf = await ensureLocalOriginalBuffer(img);
     if (!buf) {
@@ -1250,6 +1942,8 @@ async function runGeminiCheckOnImage(set, img, { silent = false } = {}) {
     }
 
     const preview = await createAiPreviewBase64(buf, img.exif?.format === 'HEIC' ? 'image/heic' : 'image/jpeg', 1024);
+    updateAiProgress({ phase: 'Analyzing with Gemini Vision…', detail: fileLabel, activeImageId: img.id });
+
     const aiRes = await analyzeImageWithGemini({
       imageBase64: preview.base64,
       mimeType: preview.mimeType,
@@ -1258,7 +1952,12 @@ async function runGeminiCheckOnImage(set, img, { silent = false } = {}) {
       model: state.geminiModel || state.meta?.aiConfig?.model || 'gemini-3.5-flash-lite'
     });
 
-    const updated = applyAiResultToImageRecord(set, img, aiRes, { overwriteManual: true, model: aiRes.model });
+    updateAiProgress({ phase: 'Saving classification…', detail: fileLabel, activeImageId: img.id });
+    const updated = applyAiResultToImageRecord(set, img, aiRes, {
+      overwriteManual: true,
+      model: aiRes.model,
+      preserveUserSlotTag
+    });
     await db.updateImage(updated);
     await refreshData();
 
@@ -1282,23 +1981,51 @@ async function runGeminiCheckOnImage(set, img, { silent = false } = {}) {
     if (!silent) showToast(`Gemini AI check failed: ${err.message}`, 'danger', 4500);
     return { ok: false, error: err.message };
   } finally {
-    state.aiBusy = false;
+    if (!insideBatch) {
+      state.aiBusy = false;
+      finishAiProgress();
+    }
   }
 }
 
-async function runGeminiCheckBatch(items, { label = 'Batch' } = {}) {
+async function runGeminiCheckBatch(items, { label = 'Batch', preserveUserSlotTag = false } = {}) {
   if (!items || items.length === 0) {
     showToast('No eligible photos to check with Gemini AI.', 'info');
-    return;
+    return { checked: 0, cancelled: false, unconfigured: false };
   }
   state.aiBusy = true;
+  state.aiCancelRequested = false;
   let checked = 0;
   let flagged = 0;
   let unconfigured = false;
 
+  startAiProgress({
+    title: `Gemini AI Checking ${label}`,
+    detail: `0 of ${items.length} photos`,
+    current: 0,
+    total: items.length,
+    phase: 'Starting Gemini Vision…',
+    onCancel: () => {
+      state.aiCancelRequested = true;
+    }
+  });
+
   try {
-    for (const { set, img } of items) {
-      const res = await runGeminiCheckOnImage(set, img, { silent: true });
+    for (let i = 0; i < items.length; i++) {
+      if (state.aiCancelRequested) break;
+      const { set, img } = items[i];
+      updateAiProgress({
+        current: i + 1,
+        total: items.length,
+        detail: img.originalFileName || img.id,
+        phase: `Analyzing photo ${i + 1} of ${items.length}`,
+        activeImageId: img.id
+      });
+      const res = await runGeminiCheckOnImage(set, img, {
+        silent: true,
+        insideBatch: true,
+        preserveUserSlotTag
+      });
       if (res.configured === false) {
         unconfigured = true;
         break;
@@ -1310,11 +2037,16 @@ async function runGeminiCheckBatch(items, { label = 'Batch' } = {}) {
     }
   } finally {
     state.aiBusy = false;
+    finishAiProgress();
   }
 
+  const cancelled = state.aiCancelRequested;
+  state.aiCancelRequested = false;
   await refreshData();
   if (unconfigured) {
     showToast('Gemini AI requires GEMINI_API_KEY in Vercel Environment Variables.', 'warn', 5500);
+  } else if (cancelled) {
+    showToast(`Gemini AI check stopped (${checked}/${items.length} photo(s) analyzed).`, 'info', 4000);
   } else {
     showToast(
       `Gemini AI checked ${checked}/${items.length} photo(s) in ${label}${flagged > 0 ? ` (${flagged} flagged for manual QA)` : ''}.`,
@@ -1322,6 +2054,7 @@ async function runGeminiCheckBatch(items, { label = 'Batch' } = {}) {
       4500
     );
   }
+  return { checked, cancelled, unconfigured };
 }
 
 async function ensureBatchAiAnalyzed(set, setImages) {
@@ -1332,16 +2065,18 @@ async function ensureBatchAiAnalyzed(set, setImages) {
       (img.exif?.format === 'JPEG' || (!img.exif?.format && /\.(jpe?g)$/i.test(img.originalFileName || ''))) &&
       imageNeedsCurationAi(img)
   );
+  let cancelled = false;
   if (activeJpgs.length > 0 && state.geminiServerEnabled && (typeof navigator === 'undefined' || navigator.onLine)) {
-    await runGeminiCheckBatch(
+    const batchRes = await runGeminiCheckBatch(
       activeJpgs.map((img) => ({ set, img })),
       { label: `${set.setId} Auto-Curate` }
     );
+    cancelled = Boolean(batchRes?.cancelled);
     await refreshData();
   }
   const latestSet = state.sets.find((s) => s.setId === set.setId) || set;
   const latestImages = state.images.filter((i) => i.setId === set.setId);
-  return { set: latestSet, setImages: latestImages };
+  return { set: latestSet, setImages: latestImages, cancelled };
 }
 
 async function applyCuratedPlanResult(set, setImages, plan, overrides = {}) {
@@ -1369,15 +2104,53 @@ async function openBatchCurateModal(setId, { autoAnalyze = true } = {}) {
     return;
   }
 
+  let modalClosedEarly = false;
+
   if (autoAnalyze) {
+    const pendingAiCount = setImages.filter(
+      (img) =>
+        !isImageSuperseded(img) &&
+        !img.isTestFixture &&
+        (img.exif?.format === 'JPEG' || (!img.exif?.format && /\.(jpe?g)$/i.test(img.originalFileName || ''))) &&
+        imageNeedsCurationAi(img)
+    ).length;
+
     if (!state.geminiServerEnabled && (typeof navigator === 'undefined' || navigator.onLine)) {
       showToast('Gemini AI not configured on server — curating using local metadata & EXIF scores.', 'warn', 4000);
     } else if (typeof navigator !== 'undefined' && !navigator.onLine) {
       showToast('Offline mode — curating using existing AI scores & EXIF/quality metrics.', 'info', 4000);
-    } else {
+    } else if (pendingAiCount > 0) {
+      openModal(`
+        <div class="section-header" style="margin-bottom:10px;">
+          <div>
+            <h2 class="section-title">AI Batch Auto-Curate (${esc(set.setId)})</h2>
+            <p class="section-subtitle">Evaluating ${pendingAiCount} unanalyzed photo(s) with Gemini Vision before building the curation plan…</p>
+          </div>
+          <button id="btn-close-curate-loading" class="btn btn-ghost btn-sm" type="button">Cancel</button>
+        </div>
+        <div id="modal-ai-loading-host">
+          ${renderAiLoadingCardHtml({
+            title: `Analyzing ${set.setId}`,
+            detail: 'Preparing previews…',
+            current: 0,
+            total: pendingAiCount,
+            phase: 'Starting Gemini Vision…'
+          })}
+        </div>
+      `);
+      modalPanel.className = 'modal-panel modal-curate';
+      document.getElementById('btn-close-curate-loading')?.addEventListener('click', () => {
+        modalClosedEarly = true;
+        state.aiCancelRequested = true;
+        closeModal();
+      });
+
       const analyzed = await ensureBatchAiAnalyzed(set, setImages);
       set = analyzed.set;
       setImages = analyzed.setImages;
+      if (modalClosedEarly || analyzed.cancelled || modalBackdrop.classList.contains('hidden')) {
+        return;
+      }
     }
   }
 
@@ -1602,10 +2375,7 @@ async function openBatchCurateModal(setId, { autoAnalyze = true } = {}) {
 
     document.getElementById('btn-curate-apply')?.addEventListener('click', async () => {
       const applyBtn = document.getElementById('btn-curate-apply');
-      if (applyBtn) {
-        applyBtn.disabled = true;
-        applyBtn.textContent = 'Curating & Deleting…';
-      }
+      const restore = setButtonLoading(applyBtn, 'Curating & Syncing…');
       const chosenRef = document.getElementById('sel-curate-sharp-ref')?.value || activeSharpId || null;
       const promoteSharp = Boolean(document.getElementById('chk-curate-promote-sharp')?.checked);
       const applySubject = Boolean(document.getElementById('chk-curate-apply-subject')?.checked);
@@ -1621,6 +2391,12 @@ async function openBatchCurateModal(setId, { autoAnalyze = true } = {}) {
         if (id && !delIds.includes(id)) keepIds.push(id);
       });
       if (chosenRef && !keepIds.includes(chosenRef)) keepIds.unshift(chosenRef);
+
+      startGlobalLoading({
+        kind: 'sync',
+        title: `Applying Curation (${set.setId})`,
+        detail: `Naming ${keepIds.length} kept photo(s) & removing ${delIds.length}…`
+      });
 
       try {
         const { curated, delRes } = await applyCuratedPlanResult(set, setImages, plan, {
@@ -1643,10 +2419,10 @@ async function openBatchCurateModal(setId, { autoAnalyze = true } = {}) {
         }
       } catch (err) {
         showToast(`Auto-curate failed: ${err.message}`, 'danger', 4500);
-        if (applyBtn) {
-          applyBtn.disabled = false;
-          refreshApplyCount();
-        }
+        restore();
+        refreshApplyCount();
+      } finally {
+        finishGlobalLoading();
       }
     });
   };
@@ -1667,7 +2443,7 @@ async function openMultiSetBatchCurateModal(targetSets = []) {
     return;
   }
 
-  // Analyze any unanalyzed JPGs across selected Sets when online & configured
+  let modalClosedEarly = false;
   if (state.geminiServerEnabled && (typeof navigator === 'undefined' || navigator.onLine)) {
     const itemsToCheck = [];
     for (const s of validSets) {
@@ -1682,8 +2458,36 @@ async function openMultiSetBatchCurateModal(targetSets = []) {
       for (const img of imgs) itemsToCheck.push({ set: s, img });
     }
     if (itemsToCheck.length > 0) {
-      await runGeminiCheckBatch(itemsToCheck, { label: `${validSets.length} Set Batch` });
+      openModal(`
+        <div class="section-header" style="margin-bottom:10px;">
+          <div>
+            <h2 class="section-title">Multi-Set AI Batch Auto-Curate (${validSets.length} Sets)</h2>
+            <p class="section-subtitle">Analyzing ${itemsToCheck.length} unchecked photo(s) with Gemini Vision before building batch curation plans…</p>
+          </div>
+          <button id="btn-close-multi-loading" class="btn btn-ghost btn-sm" type="button">Cancel</button>
+        </div>
+        <div id="modal-ai-loading-host">
+          ${renderAiLoadingCardHtml({
+            title: `Analyzing ${validSets.length} Set(s)`,
+            detail: 'Preparing previews…',
+            current: 0,
+            total: itemsToCheck.length,
+            phase: 'Starting Gemini Vision…'
+          })}
+        </div>
+      `);
+      modalPanel.className = 'modal-panel modal-curate';
+      document.getElementById('btn-close-multi-loading')?.addEventListener('click', () => {
+        modalClosedEarly = true;
+        state.aiCancelRequested = true;
+        closeModal();
+      });
+
+      const batchRes = await runGeminiCheckBatch(itemsToCheck, { label: `${validSets.length} Set Batch` });
       await refreshData();
+      if (modalClosedEarly || batchRes?.cancelled || modalBackdrop.classList.contains('hidden')) {
+        return;
+      }
     }
   }
 
@@ -1796,10 +2600,7 @@ async function openMultiSetBatchCurateModal(targetSets = []) {
 
   document.getElementById('btn-multi-curate-apply')?.addEventListener('click', async () => {
     const btn = document.getElementById('btn-multi-curate-apply');
-    if (btn) {
-      btn.disabled = true;
-      btn.textContent = 'Applying Batch Curation…';
-    }
+    const restore = setButtonLoading(btn, 'Applying Batch…');
     const delBySet = new Map();
     modalPanel.querySelectorAll('[data-multi-curate-del]:checked').forEach((chk) => {
       const id = chk.dataset.multiCurateDel;
@@ -1808,11 +2609,21 @@ async function openMultiSetBatchCurateModal(targetSets = []) {
       delBySet.get(sid).push(id);
     });
 
+    startGlobalLoading({
+      kind: 'sync',
+      title: `Batch Curating ${bundle.length} Set(s)`,
+      detail: 'Applying labels & syncing deletions…',
+      total: bundle.length
+    });
+
     let totalKept = 0;
     let totalDeleted = 0;
     let totalCloudDeleted = 0;
     try {
+      let sIdx = 0;
       for (const { set, setImages, plan } of bundle) {
+        sIdx++;
+        updateGlobalLoading({ current: sIdx, total: bundle.length, detail: `Curating ${set.setId} (${sIdx}/${bundle.length})…` });
         const setDelIds = delBySet.get(set.setId) || [];
         const { curated, delRes } = await applyCuratedPlanResult(set, setImages, plan, {
           deleteIds: setDelIds,
@@ -1831,19 +2642,18 @@ async function openMultiSetBatchCurateModal(targetSets = []) {
       render();
     } catch (err) {
       showToast(`Multi-set batch curate error: ${err.message}`, 'danger', 4500);
-      if (btn) {
-        btn.disabled = false;
-        updateMultiBtn();
-      }
+      restore();
+      updateMultiBtn();
+    } finally {
+      finishGlobalLoading();
     }
   });
 }
 
 /* ============================================================================
- * VIEW 0: OPERATIONS & QA DASHBOARD (ADMIN GALLERY + COLLECTOR HUB)
+ * VIEW A0: ADMIN OPERATIONS & QA DASHBOARD
  * ========================================================================== */
-function renderDashboardView() {
-  const isAdmin = Boolean(state.adminAuth?.authenticated);
+function renderAdminDashboardView() {
   const campaign = state.meta?.campaign || {};
   const supaCfg = state.meta?.supabaseConfig || {};
   const supaConfigured = Boolean(supaCfg.url && supaCfg.anonKey);
@@ -1884,6 +2694,22 @@ function renderDashboardView() {
   const gallerySetFilter = state.adminGallerySetFilter || 'all';
   const galleryImages = activeImages.filter((img) => gallerySetFilter === 'all' || img.setId === gallerySetFilter);
 
+  const ledger = buildSubmissionDeviceLedger({
+    sets: state.sets,
+    images: state.images,
+    devices: state.devices,
+    sessionHistory: sessions
+  });
+  const ledgerBySetId = new Map(ledger.submissions.map((sub) => [sub.setId, sub]));
+  const empFilter = state.adminSubmissionEmployeeFilter || 'all';
+  const devFilter = state.adminSubmissionDeviceFilter || 'all';
+  const filteredSubmissions = ledger.submissions.filter((sub) => {
+    const empKey = (sub.submitterEmail || sub.submitterName || '').toLowerCase();
+    if (empFilter !== 'all' && empKey !== empFilter) return false;
+    if (devFilter !== 'all' && sub.deviceId !== devFilter) return false;
+    return true;
+  });
+
   const topShortfalls = [...metrics.bucketRows]
     .sort((a, b) => b.remaining - a.remaining)
     .slice(0, 5);
@@ -1896,23 +2722,6 @@ function renderDashboardView() {
     : '—';
 
   viewRoot.innerHTML = `
-    ${renderSessionHeroOrActiveBarHtml()}
-
-    ${!isAdmin ? `
-      <section class="card" style="background: #F8FAFF; border-color: #BFDBFE; margin-bottom: 14px;">
-        <div class="row-between">
-          <div>
-            <h2 class="section-title" style="font-size:0.96rem;">Collector Guided Workflow Active (7 Steps)</h2>
-            <p class="section-subtitle">Tap <strong>Start Set</strong> to reserve a Set ID, take 1 sharp reference + 4–7 variations, fix flags, and confirm upload. Admin reviewer? Sign in to inspect uploaded phone photos.</p>
-          </div>
-          <div class="row-gap">
-            <button id="btn-dash-collector-start-set" class="btn btn-primary btn-sm" type="button">1. Start a Set</button>
-            <button id="btn-dash-admin-login" class="btn btn-secondary btn-sm" type="button">Admin Login</button>
-          </div>
-        </div>
-      </section>
-    ` : ''}
-
     ${totalQueuedCount > 0 ? `
       <section class="preflight-banner" style="background: #FEF3C7; border-color: #F59E0B; color: #92400E;">
         <div class="preflight-body">
@@ -1923,63 +2732,142 @@ function renderDashboardView() {
       </section>
     ` : ''}
 
-    ${isAdmin ? `
-      <section class="card" aria-label="Admin Cloud Image Gallery">
-        <div class="section-header">
-          <div>
-            <h2 class="section-title">Admin Cloud Image Gallery (${galleryImages.length} Uploaded Photo(s))</h2>
-            <p class="section-subtitle">Signed in as <strong class="mono">${esc(state.adminAuth.email)}</strong> • Tap any photo for full resolution, EXIF &amp; QA actions</p>
-          </div>
-          <div class="row-gap">
-            <select id="sel-admin-gallery-set" class="select select-sm" style="width:auto; min-width:150px;">
-              <option value="all" ${gallerySetFilter === 'all' ? 'selected' : ''}>All Sets (${state.sets.length})</option>
-              ${state.sets.map((s) => `<option value="${esc(s.setId)}" ${gallerySetFilter === s.setId ? 'selected' : ''}>${esc(computeSetFolderName(s))}</option>`).join('')}
-            </select>
-            <button id="btn-admin-auto-curate" class="btn btn-pass btn-sm" type="button" ${galleryImages.length === 0 || state.aiBusy ? 'disabled' : ''}>${state.aiBusy ? 'AI Working…' : 'Auto-Curate Batch'}</button>
-            <button id="btn-admin-refresh-cloud" class="btn btn-primary btn-sm" type="button" ${supaConfigured ? '' : 'disabled'}>Refresh Cloud Uploads</button>
-            <button id="btn-admin-push-qa" class="btn btn-secondary btn-sm" type="button" ${supaConfigured ? '' : 'disabled'}>Push QA Decisions</button>
-          </div>
+    <section class="card" aria-label="Admin Cloud Image Gallery">
+      <div class="section-header">
+        <div>
+          <h2 class="section-title">Admin Cloud Image Gallery (${galleryImages.length} Photo(s))</h2>
+          <p class="section-subtitle">Signed in as <strong class="mono">${esc(state.adminAuth?.email || 'Admin')}</strong> • Tap any photo for full resolution, EXIF &amp; QA actions</p>
         </div>
+        <div class="row-gap">
+          <select id="sel-admin-gallery-set" class="select select-sm" style="width:auto; min-width:150px;">
+            <option value="all" ${gallerySetFilter === 'all' ? 'selected' : ''}>All Sets (${state.sets.length})</option>
+            ${state.sets.map((s) => `<option value="${esc(s.setId)}" ${gallerySetFilter === s.setId ? 'selected' : ''}>${esc(computeSetFolderName(s))}</option>`).join('')}
+          </select>
+          <button id="btn-admin-auto-curate" class="btn btn-pass btn-sm" type="button" ${galleryImages.length === 0 || state.aiBusy ? 'disabled' : ''}>${state.aiBusy ? 'AI Working…' : 'Auto-Curate Batch'}</button>
+          <button id="btn-admin-refresh-cloud" class="btn btn-primary btn-sm" type="button" ${supaConfigured ? '' : 'disabled'}>Refresh Cloud Uploads</button>
+          <button id="btn-admin-push-qa" class="btn btn-secondary btn-sm" type="button" ${supaConfigured ? '' : 'disabled'}>Push QA Decisions</button>
+        </div>
+      </div>
 
-        ${galleryImages.length === 0 ? `
-          <div class="empty-state" style="padding:20px 12px;">
-            <p style="margin:0; font-weight:600;">No uploaded phone images found yet</p>
-            <p style="margin:4px 0 0; font-size:0.8rem;">Click <strong>Refresh Cloud Uploads</strong> to pull remote sets and photos from Supabase.</p>
-          </div>
-        ` : `
-          <div class="admin-gallery-grid">
-            ${galleryImages.map((img) => {
-              const set = setMap.get(img.setId);
-              const folder = set ? computeSetFolderName(set) : img.setId;
-              const thumb = state.thumbnails.get(img.id);
-              const dispName = img.deliveryFileName || img.originalFileName || img.id;
-              return `
-                <article class="admin-photo-tile">
-                  <button type="button" class="admin-photo-preview-btn" data-cloud-thumb-slot="${esc(img.id)}" data-admin-lightbox="${esc(img.id)}" data-admin-set-id="${esc(img.setId)}">
-                    ${thumb
-                      ? `<img src="${thumb}" alt="${esc(dispName)}">`
-                      : `<span>Loading Cloud Preview…</span>`
-                    }
-                  </button>
-                  <div class="mono" style="font-size:0.75rem; font-weight:700; word-break:break-all;">${esc(folder)} / ${esc(dispName)}</div>
-                  <div class="row-gap" style="gap:4px;">
-                    <span class="badge ${img.qaStatus === 'Internally Approved' ? 'badge-pass' : (isImageRejectedOrHeld(img) ? 'badge-danger' : 'badge-warn')}">${esc(img.qaStatus || 'Awaiting QA')}</span>
-                    <span class="badge badge-info">${esc(img.tf || '?')}_${esc(img.imageType || 'Untagged')}</span>
-                    ${img.exif?.status === 'OK' ? '<span class="badge badge-pass">EXIF OK</span>' : ''}
+      ${galleryImages.length === 0 ? `
+        <div class="empty-state" style="padding:20px 12px;">
+          <p style="margin:0; font-weight:600;">No uploaded phone images found yet</p>
+          <p style="margin:4px 0 0; font-size:0.8rem;">Click <strong>Refresh Cloud Uploads</strong> to pull remote sets and photos from Supabase.</p>
+        </div>
+      ` : `
+        <div class="admin-gallery-grid">
+          ${galleryImages.map((img) => {
+            const set = setMap.get(img.setId);
+            const sub = ledgerBySetId.get(img.setId);
+            const folder = set ? computeSetFolderName(set) : img.setId;
+            const thumb = state.thumbnails.get(img.id);
+            const dispName = img.deliveryFileName || img.originalFileName || img.id;
+            const imgSub = img.uploadedByEmail || img.uploadedByName || sub?.submitterEmail || sub?.submitterName || 'Unassigned';
+            const imgDev = img.exif?.model ? `${img.captureDeviceId || set?.deviceId || 'D01'} (${img.exif.model})` : (sub?.deviceName || set?.deviceId || 'Unknown');
+            return `
+              <article class="admin-photo-tile">
+                <button type="button" class="admin-photo-preview-btn" data-cloud-thumb-slot="${esc(img.id)}" data-admin-lightbox="${esc(img.id)}" data-admin-set-id="${esc(img.setId)}">
+                  ${thumb ? `<img src="${thumb}" alt="${esc(dispName)}">` : thumbPlaceholderHtml(img)}
+                  <div class="photo-ai-overlay" data-ai-card-overlay="${esc(img.id)}" hidden>
+                    <span class="spinner spinner-sm" aria-hidden="true"></span>
+                    <span>AI Checking…</span>
                   </div>
-                  <div class="row-gap" style="gap:5px; margin-top:auto;">
-                    <button class="btn btn-secondary btn-sm" type="button" data-admin-lightbox="${esc(img.id)}" data-admin-set-id="${esc(img.setId)}">Preview</button>
-                    <button class="btn btn-pass btn-sm" type="button" data-admin-approve="${esc(img.id)}">Approve</button>
-                    <button class="btn btn-danger btn-sm" type="button" data-admin-reshoot="${esc(img.id)}">Reshoot</button>
-                    <button class="btn btn-primary btn-sm" type="button" data-dash-open-loupe="${esc(img.setId)}" data-dash-img-id="${esc(img.id)}">Loupe</button>
-                  </div>
-                </article>
-              `;
+                </button>
+                <div class="mono" style="font-size:0.75rem; font-weight:700; word-break:break-all;">${esc(folder)} / ${esc(dispName)}</div>
+                <div style="font-size:0.72rem; color:var(--ink-secondary); word-break:break-word;">
+                  By <strong>${esc(imgSub)}</strong> • <span class="mono">${esc(imgDev)}</span>
+                </div>
+                <div class="row-gap" style="gap:4px;">
+                  <span class="badge ${img.qaStatus === 'Internally Approved' ? 'badge-pass' : (isImageRejectedOrHeld(img) ? 'badge-danger' : 'badge-warn')}">${esc(img.qaStatus || 'Awaiting QA')}</span>
+                  <span class="badge badge-info">${esc(img.tf || '?')}_${esc(img.imageType || 'Untagged')}</span>
+                  ${img.exif?.status === 'OK' ? '<span class="badge badge-pass">EXIF OK</span>' : ''}
+                </div>
+                <div class="row-gap" style="gap:5px; margin-top:auto;">
+                  <button class="btn btn-secondary btn-sm" type="button" data-admin-lightbox="${esc(img.id)}" data-admin-set-id="${esc(img.setId)}">Preview</button>
+                  <button class="btn btn-pass btn-sm" type="button" data-admin-approve="${esc(img.id)}">Approve</button>
+                  <button class="btn btn-danger btn-sm" type="button" data-admin-reshoot="${esc(img.id)}">Reshoot</button>
+                  <button class="btn btn-primary btn-sm" type="button" data-dash-open-loupe="${esc(img.setId)}" data-dash-img-id="${esc(img.id)}">Loupe</button>
+                </div>
+              </article>
+            `;
+          }).join('')}
+        </div>
+      `}
+    </section>
+
+    <section class="card" aria-label="Submissions and Devices Used">
+      <div class="section-header">
+        <div>
+          <h2 class="section-title">Submissions &amp; Devices Used (${filteredSubmissions.length})</h2>
+          <p class="section-subtitle">Track each employee submission, workspace email, capture phone &amp; EXIF camera verification</p>
+        </div>
+        <div class="row-gap">
+          <select id="sel-sub-employee" class="select select-sm" style="width:auto; min-width:165px;">
+            <option value="all" ${empFilter === 'all' ? 'selected' : ''}>All Employees (${ledger.byEmployee.length})</option>
+            ${ledger.byEmployee.map((emp) => {
+              const key = (emp.email || emp.name || '').toLowerCase();
+              const label = emp.email ? `${emp.name} (${emp.email})` : emp.name;
+              return `<option value="${esc(key)}" ${empFilter === key ? 'selected' : ''}>${esc(label)} · ${emp.setCount}</option>`;
             }).join('')}
-          </div>
-        `}
-      </section>
-    ` : ''}
+          </select>
+          <select id="sel-sub-device" class="select select-sm" style="width:auto; min-width:165px;">
+            <option value="all" ${devFilter === 'all' ? 'selected' : ''}>All Devices (${ledger.byDevice.length})</option>
+            ${ledger.byDevice.map((dev) => `<option value="${esc(dev.deviceId)}" ${devFilter === dev.deviceId ? 'selected' : ''}>${esc(dev.deviceId)} — ${esc(dev.deviceName)} · ${dev.setCount}</option>`).join('')}
+          </select>
+        </div>
+      </div>
+
+      ${ledger.byEmployee.length > 0 ? `
+        <div class="employee-summary-grid">
+          ${ledger.byEmployee.map((emp) => `
+            <div class="employee-chip-card">
+              <div style="font-weight:700; font-size:0.84rem;">${esc(emp.name)}</div>
+              <div class="mono" style="font-size:0.74rem; color:var(--ink-secondary); word-break:break-all;">${esc(emp.email || 'No email stamped')}</div>
+              <div style="font-size:0.75rem; color:var(--ink-secondary);">${emp.setCount} Set(s) (${emp.submittedCount} submitted) • ${emp.photoCount} photo(s)</div>
+              <div style="font-size:0.73rem; color:#0369A1; font-weight:600;">Devices: ${esc(emp.devicesUsed.join(', ') || 'None')}</div>
+            </div>
+          `).join('')}
+        </div>
+      ` : ''}
+
+      ${filteredSubmissions.length === 0 ? `
+        <div class="empty-state" style="padding:18px 12px;">
+          <p style="margin:0; font-weight:600;">No submissions match the selected filters</p>
+        </div>
+      ` : `
+        <div class="submission-ledger-list">
+          ${filteredSubmissions.slice(0, 25).map((sub) => {
+            const devLabel = sub.deviceName && sub.deviceName !== sub.deviceId
+              ? `${sub.deviceId} — ${sub.deviceName}`
+              : sub.deviceId;
+            return `
+              <div class="submission-ledger-row">
+                <div class="submission-ledger-main">
+                  <div class="row-gap" style="gap:6px; align-items:center;">
+                    <strong class="mono" style="font-size:0.86rem;">${esc(sub.folderName)}</strong>
+                    <span class="badge ${sub.submissionStatus === 'Submitted for QA' ? 'badge-pass' : (sub.submissionStatus === 'Queued for upload' ? 'badge-warn' : 'badge-info')}">${esc(sub.submissionStatus)}</span>
+                  </div>
+                  <div style="font-size:0.79rem; color:var(--ink-secondary); margin-top:4px;">
+                    Employee: <strong>${esc(sub.submitterName)}</strong>
+                    ${sub.submitterEmail ? `(<span class="mono">${esc(sub.submitterEmail)}</span>)` : ''}
+                    • ${sub.sharpCount} Sharp + ${sub.blurCount} Blur (${sub.photoCount} total)
+                    ${sub.submittedAt ? ` • ${esc(formatShortDate(sub.submittedAt))}` : ''}
+                  </div>
+                  <div class="row-gap" style="margin-top:6px; gap:6px;">
+                    <span class="device-pill">Device: ${esc(devLabel)}</span>
+                    ${sub.exifDevices.length > 0 ? `<span class="device-pill ${sub.deviceMismatch ? 'is-warn' : ''}">EXIF Camera: ${esc(sub.exifDevices.join(', '))}${sub.deviceMismatch ? ' (Check Match)' : ''}</span>` : ''}
+                    ${sub.clientPlatform ? `<span class="badge badge-info">${esc(sub.clientPlatform)}</span>` : ''}
+                  </div>
+                </div>
+                <div class="row-gap">
+                  <button class="btn btn-secondary btn-sm" type="button" data-open-submission-set="${esc(sub.setId)}">Open Set</button>
+                </div>
+              </div>
+            `;
+          }).join('')}
+        </div>
+      `}
+    </section>
 
     <div class="card">
       <div class="section-header">
@@ -2070,7 +2958,7 @@ function renderDashboardView() {
       ${queueItems.length === 0 ? `
         <div class="empty-state" style="padding: 20px 12px;">
           <p style="margin:0; font-weight:600;">No photos in this QA queue</p>
-          <p style="margin:4px 0 0; font-size:0.8rem;">Start a Set to capture photos, or click <strong>Pull Cloud QA</strong> to load remote submissions.</p>
+          <p style="margin:4px 0 0; font-size:0.8rem;">Click <strong>Pull Cloud QA</strong> above to load latest submissions.</p>
         </div>
       ` : `
         <div class="qa-queue-list">
@@ -2083,10 +2971,7 @@ function renderDashboardView() {
               <div class="qa-queue-row">
                 <div class="qa-queue-row-main">
                   <div class="qa-queue-thumb" data-cloud-thumb-slot="${esc(img.id)}" data-admin-lightbox="${esc(img.id)}" data-admin-set-id="${esc(img.setId)}" style="cursor:pointer;">
-                    ${thumb
-                      ? `<img class="qa-queue-thumb" src="${thumb}" alt="${esc(img.originalFileName)}">`
-                      : (supaConfigured ? 'CLOUD' : esc(img.exif?.format || 'JPG'))
-                    }
+                    ${thumb ? `<img class="qa-queue-thumb" src="${thumb}" alt="${esc(img.originalFileName)}">` : thumbPlaceholderHtml(img)}
                   </div>
                   <div style="min-width:0;">
                     <div class="mono" style="font-weight:700; font-size:0.84rem; word-break:break-all;">${esc(folder)} / ${esc(img.deliveryFileName || img.originalFileName)}</div>
@@ -2119,7 +3004,6 @@ function renderDashboardView() {
       ${sessions.length === 0 ? `
         <div class="empty-state" style="padding: 18px 12px;">
           <p style="margin:0; font-weight:600;">No closed sessions yet</p>
-          <p style="margin:4px 0 0; font-size:0.8rem;">Tap <strong>Start Collection Session</strong> or <strong>1. Start a Set</strong> above.</p>
         </div>
       ` : `
         <div class="stack-sm">
@@ -2127,10 +3011,10 @@ function renderDashboardView() {
             <div class="session-history-row">
               <div>
                 <div style="font-weight:700; font-size:0.86rem;">
-                  ${esc(s.collectorId)} • <span class="mono">${esc(s.deviceId)}</span> • ${esc(BUCKET_MAP[s.collectionBucket]?.label || s.collectionBucket)}
+                  ${esc(s.collectorId)}${s.collectorEmail ? ` (<span class="mono">${esc(s.collectorEmail)}</span>)` : ''} • <span class="mono">${esc(s.deviceLabel || getDeviceDisplayLabel(s.deviceId))}</span> • ${esc(BUCKET_MAP[s.collectionBucket]?.label || s.collectionBucket)}
                 </div>
                 <div style="font-size:0.76rem; color:var(--ink-secondary); margin-top:2px;">
-                  ${Number(s.setCount) || 0} Set(s) • ${Number(s.imageCount) || 0} Photo(s) • Ended ${esc(formatShortDate(s.endedAt || s.startedAt))}
+                  ${Number(s.setCount) || 0} Set(s) • ${Number(s.imageCount) || 0} Photo(s) • Ended ${esc(formatShortDate(s.endedAt || s.startedAt))}${s.clientDevice ? ` • ${esc(s.clientDevice)}` : ''}
                 </div>
               </div>
               <div class="row-gap">
@@ -2149,7 +3033,7 @@ function renderDashboardView() {
       <div class="section-header">
         <div>
           <h2 class="section-title">Top Shortfall Buckets</h2>
-          <p class="section-subtitle">Prioritize these categories in your next collection Set</p>
+          <p class="section-subtitle">Prioritize these categories across the 28,000-image plan</p>
         </div>
       </div>
 
@@ -2166,7 +3050,7 @@ function renderDashboardView() {
                   <strong style="font-size:0.86rem;">${esc(b.label)}</strong>
                   <div style="font-size:0.76rem; color:var(--ink-secondary);">${count.toLocaleString()} / ${target.toLocaleString()} (${remaining.toLocaleString()} left)</div>
                 </div>
-                <button class="btn btn-secondary btn-sm" type="button" data-dash-start-bucket="${esc(b.code)}">Start Set</button>
+                <button class="btn btn-secondary btn-sm" type="button" data-dash-start-bucket="${esc(b.code)}">Create Set</button>
               </div>
               <div class="progress-track"><div class="progress-fill" style="width:${Math.max(1, pct)}%"></div></div>
             </div>
@@ -2176,41 +3060,59 @@ function renderDashboardView() {
     </div>
   `;
 
-  document.getElementById('btn-hero-start-session')?.addEventListener('click', openStartSessionModal);
-  document.getElementById('btn-hero-guide')?.addEventListener('click', () => openShootingGuideModal());
-  document.getElementById('btn-dash-collector-start-set')?.addEventListener('click', () => setActiveTab('new-set'));
-  document.getElementById('btn-dash-admin-login')?.addEventListener('click', openAdminLoginModal);
-
-  document.getElementById('btn-active-guide')?.addEventListener('click', () => {
-    const act = state.meta?.activeSession;
-    openShootingGuideModal({
-      bucketCode: act?.collectionBucket || 'FoodDaily',
-      lightingCode: act?.lightingCategory || 'Daylight'
-    });
-  });
-  document.getElementById('btn-active-new-set')?.addEventListener('click', () => {
-    const act = state.meta?.activeSession;
-    if (act) {
-      state.newSetDraft.collectionBucket = act.collectionBucket;
-      state.newSetDraft.subjectCategory = act.subjectCategory;
-      state.newSetDraft.lightingCategory = act.lightingCategory;
-      state.newSetDraft.deviceId = act.deviceId;
+  document.getElementById('btn-dash-retry-qa')?.addEventListener('click', async (e) => {
+    const restore = setButtonLoading(e.currentTarget, 'Retrying…');
+    try {
+      await retryPendingQaUploads({ silent: false });
+      render();
+    } finally {
+      restore();
     }
-    setActiveTab('new-set');
   });
-  document.getElementById('btn-active-end-session')?.addEventListener('click', openEndSessionModal);
-
-  document.getElementById('btn-dash-retry-qa')?.addEventListener('click', () => retryPendingQaUploads({ silent: false }));
   document.getElementById('btn-dash-open-quotas')?.addEventListener('click', () => setActiveTab('quotas'));
-  document.getElementById('btn-dash-sync-pull')?.addEventListener('click', () => pullFromSupabaseAndHydrate({ silent: false }));
-  document.getElementById('btn-admin-refresh-cloud')?.addEventListener('click', () => pullFromSupabaseAndHydrate({ silent: false }));
+  document.getElementById('btn-dash-sync-pull')?.addEventListener('click', async (e) => {
+    const restore = setButtonLoading(e.currentTarget, 'Pulling…');
+    try {
+      await pullFromSupabaseAndHydrate({ silent: false });
+    } finally {
+      restore();
+    }
+  });
+  document.getElementById('btn-admin-refresh-cloud')?.addEventListener('click', async (e) => {
+    const restore = setButtonLoading(e.currentTarget, 'Refreshing…');
+    try {
+      await pullFromSupabaseAndHydrate({ silent: false });
+    } finally {
+      restore();
+    }
+  });
 
   document.getElementById('sel-admin-gallery-set')?.addEventListener('change', (e) => {
     state.adminGallerySetFilter = e.target.value;
-    renderDashboardView();
+    renderAdminDashboardView();
   });
 
-  document.getElementById('btn-admin-push-qa')?.addEventListener('click', async () => {
+  document.getElementById('sel-sub-employee')?.addEventListener('change', (e) => {
+    state.adminSubmissionEmployeeFilter = e.target.value;
+    renderAdminDashboardView();
+  });
+
+  document.getElementById('sel-sub-device')?.addEventListener('change', (e) => {
+    state.adminSubmissionDeviceFilter = e.target.value;
+    renderAdminDashboardView();
+  });
+
+  viewRoot.querySelectorAll('[data-open-submission-set]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      state.activeSetId = btn.dataset.openSubmissionSet;
+      state.tab = 'sets';
+      render();
+    });
+  });
+
+  document.getElementById('btn-admin-push-qa')?.addEventListener('click', async (e) => {
+    const restore = setButtonLoading(e.currentTarget, 'Pushing QA…');
+    startGlobalLoading({ kind: 'sync', title: 'Pushing QA Decisions', detail: 'Syncing to Supabase…' });
     const c = state.meta?.supabaseConfig || {};
     try {
       const res = await pushWorkspaceToSupabase({
@@ -2233,6 +3135,9 @@ function renderDashboardView() {
       showToast(`Pushed QA decisions (${res.pushedSets} Sets, ${res.pushedImages} images).`, 'pass');
     } catch (err) {
       showToast(err.message, 'danger');
+    } finally {
+      finishGlobalLoading();
+      restore();
     }
   });
 
@@ -2246,15 +3151,20 @@ function renderDashboardView() {
     await openMultiSetBatchCurateModal(state.sets);
   });
 
-  document.getElementById('btn-dash-ai-batch')?.addEventListener('click', async () => {
-    await runGeminiCheckBatch(uncheckedJpgItems.slice(0, 12), { label: 'Dashboard QA Queue' });
-    renderDashboardView();
+  document.getElementById('btn-dash-ai-batch')?.addEventListener('click', async (e) => {
+    const restore = setButtonLoading(e.currentTarget, 'AI Checking…');
+    try {
+      await runGeminiCheckBatch(uncheckedJpgItems.slice(0, 12), { label: 'Dashboard QA Queue' });
+      renderAdminDashboardView();
+    } finally {
+      restore();
+    }
   });
 
   viewRoot.querySelectorAll('[data-dash-qa-filter]').forEach((btn) => {
     btn.addEventListener('click', () => {
       state.qaQueueFilter = btn.dataset.dashQaFilter;
-      renderDashboardView();
+      renderAdminDashboardView();
     });
   });
 
@@ -2271,9 +3181,14 @@ function renderDashboardView() {
       const img = state.images.find((x) => x.id === btn.dataset.adminApprove);
       const set = setMap.get(img?.setId);
       if (!img) return;
-      await applyAdminQaAction(set, img, 'Internally Approved');
-      showToast('Approved for QA & synced.', 'pass');
-      renderDashboardView();
+      const restore = setButtonLoading(btn, 'Saving…');
+      try {
+        await applyAdminQaAction(set, img, 'Internally Approved');
+        showToast('Approved for QA & synced.', 'pass');
+        renderAdminDashboardView();
+      } finally {
+        restore();
+      }
     });
   });
 
@@ -2283,9 +3198,14 @@ function renderDashboardView() {
       const set = setMap.get(img?.setId);
       if (!img) return;
       const reason = prompt('Reshoot reason for collector:') || 'Reshoot requested by Admin';
-      await applyAdminQaAction(set, img, 'Needs Reshoot', reason);
-      showToast('Reshoot requested & synced.', 'warn');
-      renderDashboardView();
+      const restore = setButtonLoading(btn, 'Saving…');
+      try {
+        await applyAdminQaAction(set, img, 'Needs Reshoot', reason);
+        showToast('Reshoot requested & synced.', 'warn');
+        renderAdminDashboardView();
+      } finally {
+        restore();
+      }
     });
   });
 
@@ -2295,7 +3215,6 @@ function renderDashboardView() {
       state.activeSetId = btn.dataset.dashOpenLoupe;
       state.reviewPane.expanded = true;
       state.reviewPane.rightId = btn.dataset.dashImgId;
-      document.querySelectorAll('.nav-item').forEach((n) => n.classList.toggle('active', n.dataset.tab === 'sets'));
       render();
     });
   });
@@ -2304,11 +3223,14 @@ function renderDashboardView() {
     btn.addEventListener('click', async () => {
       const sess = (state.meta?.sessionHistory || []).find((s) => s.id === btn.dataset.dashUploadSession);
       if (!sess) return;
-      btn.disabled = true;
-      btn.textContent = 'Uploading…';
-      const res = await syncSessionUploadState(sess, { uploadOriginals: true });
-      showToast(res.ok ? `Uploaded session (${res.storageUploaded} originals).` : `Queued: ${res.reason}`, res.ok ? 'pass' : 'warn');
-      renderDashboardView();
+      const restore = setButtonLoading(btn, 'Uploading…');
+      try {
+        const res = await syncSessionUploadState(sess, { uploadOriginals: true, showGlobalProgress: true });
+        showToast(res.ok ? `Uploaded session (${res.storageUploaded} originals).` : `Queued: ${res.reason}`, res.ok ? 'pass' : 'warn');
+        renderAdminDashboardView();
+      } finally {
+        restore();
+      }
     });
   });
 
@@ -2318,7 +3240,7 @@ function renderDashboardView() {
       const b = BUCKET_MAP[code];
       state.newSetDraft.collectionBucket = code;
       state.newSetDraft.subjectCategory = b ? b.defaultClientSubject : '';
-      setActiveTab('new-set');
+      openAdminNewSetModal();
     });
   });
 
@@ -2326,80 +3248,1176 @@ function renderDashboardView() {
 }
 
 /* ============================================================================
- * VIEW 1: SETS LIST
+ * COLLECTOR WORKFLOW VIEWS (SIMPLIFIED SHARP-FIRST + REQUIRED BLURRED EFFECTS)
  * ========================================================================== */
-function renderSessionHeroOrActiveBarHtml() {
-  const active = state.meta?.activeSession || null;
-  if (!active) {
-    return `
-      <section class="session-hero" aria-label="Start Collection Session & Workflow">
-        <div class="session-hero-top">
-          <div class="session-hero-brand">
-            <aces-logo theme="dark" size="92" animate="none" wordmark="show" label="ACES Intelligence"></aces-logo>
-            <div>
-              <h2 class="session-hero-title">Ready for Field Collection</h2>
-              <p class="session-hero-sub">
-                Start a session to lock your phone ID, monthly bucket &amp; lighting, review the shooting guide, and organize raw camera <span class="mono">.JPG</span>s.
-              </p>
-            </div>
-          </div>
-          <div class="session-hero-actions">
-            <button id="btn-hero-start-session" class="btn btn-hero-start" type="button">▶ Start Collection Session</button>
-            <button id="btn-hero-guide" class="btn btn-hero-ghost" type="button">Photo Guide</button>
-          </div>
-        </div>
-
-        <div class="workflow-steps">
-          <div class="workflow-step">
-            <div class="workflow-step-title"><span class="workflow-step-num">1</span>Start Session</div>
-            <div class="workflow-step-desc">Pick phone, monthly bucket &amp; lighting; review pre-capture guide.</div>
-          </div>
-          <div class="workflow-step">
-            <div class="workflow-step-title"><span class="workflow-step-num">2</span>Native Camera</div>
-            <div class="workflow-step-desc">Shoot 5–8 genuine photos (Most Compatible .JPG, ≥1 Sharp ref).</div>
-          </div>
-          <div class="workflow-step">
-            <div class="workflow-step-title"><span class="workflow-step-num">3</span>Import &amp; Tag</div>
-            <div class="workflow-step-desc">Import via Files or Options→Current, verify EXIF &amp; link consent.</div>
-          </div>
-          <div class="workflow-step">
-            <div class="workflow-step-title"><span class="workflow-step-num">4</span>QA &amp; Sync</div>
-            <div class="workflow-step-desc">Inspect in Split Loupe, push to Supabase &amp; export delivery ZIP.</div>
-          </div>
-        </div>
-      </section>
-    `;
-  }
-
-  const sessionSetIds = new Set(active.setIds || []);
-  const sessionImages = state.images.filter((i) => sessionSetIds.has(i.setId) && !isImageSuperseded(i));
-  const sessionBucketLabel = BUCKET_MAP[active.collectionBucket]?.label || active.collectionBucket;
+function renderCollectorQuickStartCardHtml({ activeSession = null } = {}) {
+  const metrics = computeQuotaMetrics({
+    sets: state.sets,
+    images: state.images,
+    devices: state.devices,
+    allocations: state.allocations,
+    deliveryRevisions: state.deliveryRevisions,
+    campaign: state.meta?.campaign || {},
+    approvalBasis: state.meta?.approvalBasis || 'all_eligible'
+  });
+  const topTwoBuckets = new Set(
+    [...metrics.bucketRows].sort((a, b) => b.remaining - a.remaining).slice(0, 2).map((b) => b.code)
+  );
+  const selectedBucket = BUCKET_MAP[state.newSetDraft.collectionBucket] || COLLECTION_BUCKETS[0];
+  const ident = getSignedInIdentity();
+  const collectorId = ident.name || state.meta?.activeCollectorId || 'Collector-1';
 
   return `
-    <section class="active-session-bar" aria-label="Active Collection Session">
-      <div class="row-between">
-        <div class="row-gap">
-          <span class="session-live-pill"><span class="session-live-dot" aria-hidden="true"></span>Session Active</span>
-          <span class="mono" style="font-weight:800; font-size:0.95rem;">Elapsed: <span class="session-timer-text">${esc(formatSessionElapsed(active.startedAt))}</span></span>
+    <section class="card quick-start-card" aria-label="Quick Start Capture Session">
+      <div class="section-header" style="margin-bottom:8px;">
+        <div>
+          <h2 class="section-title">${activeSession ? 'Start Another Set in This Session' : 'Start a Photo Session'}</h2>
+          <p class="section-subtitle">Pick your subject &amp; lighting, shoot 1 sharp photo first, then add blurred effects.</p>
         </div>
-        <div class="row-gap">
-          <button id="btn-active-new-set" class="btn btn-primary btn-sm" type="button">+ New Set in Session</button>
-          <button id="btn-active-guide" class="btn btn-secondary btn-sm" type="button">Photo Guide</button>
-          <button id="btn-active-end-session" class="btn btn-danger btn-sm" type="button">End Session</button>
-        </div>
+        ${activeSession ? `<button id="btn-cancel-extra-set" class="btn btn-ghost btn-sm" type="button">Back to Current Set</button>` : ''}
       </div>
-      <div class="exif-strip" style="margin-top: 10px;">
-        <span><strong>Collector:</strong> ${esc(active.collectorId)}</span>
-        <span><strong>Device:</strong> ${esc(active.deviceId)}</span>
-        <span><strong>Bucket:</strong> ${esc(sessionBucketLabel)}</span>
-        <span><strong>Lighting:</strong> ${esc(active.lightingCategory)}</span>
-        <span><strong>Session Sets:</strong> ${sessionSetIds.size}</span>
-        <span><strong>Session Photos:</strong> ${sessionImages.length}</span>
+
+      <div class="stack-md">
+        <div>
+          <span class="field-label">1. What are you photographing?</span>
+          <div class="chip-grid">
+            ${COLLECTION_BUCKETS.map((b) => `
+              <button type="button" class="chip-option ${state.newSetDraft.collectionBucket === b.code ? 'selected' : ''}" data-qs-bucket="${b.code}">
+                <span class="chip-code">${esc(b.label)}</span>
+                ${topTwoBuckets.has(b.code) ? '<span class="badge badge-info" style="margin-top:4px; font-size:0.65rem; padding:1px 6px;">Needed Most</span>' : ''}
+              </button>
+            `).join('')}
+          </div>
+        </div>
+
+        ${selectedBucket.code === 'Architecture' ? `
+          <div>
+            <span class="field-label">Pick exact building framing (Required)</span>
+            <div class="chip-grid">
+              ${ARCHITECTURE_SUBJECT_PROMPTS.map((ap) => `
+                <button type="button" class="chip-option ${state.newSetDraft.subjectCategory === ap.code ? 'selected' : ''}" data-qs-subject="${ap.code}">
+                  <span class="chip-code">${esc(ap.title)}</span>
+                  <span class="chip-desc">${esc(ap.hint)}</span>
+                </button>
+              `).join('')}
+            </div>
+          </div>
+        ` : (selectedBucket.code === 'PeoplePlan' ? `
+          <div>
+            <span class="field-label">Individual or Group?</span>
+            <div class="chip-grid">
+              <button type="button" class="chip-option ${state.newSetDraft.subjectCategory === 'People' ? 'selected' : ''}" data-qs-subject="People">
+                <span class="chip-code">1 Person (People)</span>
+              </button>
+              <button type="button" class="chip-option ${state.newSetDraft.subjectCategory === 'PeopleGroup' ? 'selected' : ''}" data-qs-subject="PeopleGroup">
+                <span class="chip-code">2+ People (PeopleGroup)</span>
+              </button>
+            </div>
+          </div>
+        ` : '')}
+
+        <div>
+          <span class="field-label">2. Lighting</span>
+          <div class="filter-row">
+            ${LIGHTING_CATEGORIES.map((l) => `
+              <button type="button" class="pill-btn ${state.newSetDraft.lightingCategory === l.code ? 'active' : ''}" data-qs-lighting="${l.code}">
+                ${esc(l.code)}
+              </button>
+            `).join('')}
+          </div>
+        </div>
+
+        <div class="controls-grid" style="margin-top:0;">
+          <div>
+            <label class="field-label" for="qs-device">3. Your Phone</label>
+            <select id="qs-device" class="select select-sm">
+              ${state.devices.map((d) => `<option value="${esc(d.deviceId)}" ${state.newSetDraft.deviceId === d.deviceId ? 'selected' : ''}>${esc(d.deviceId)} — ${esc(d.manufacturer)} ${esc(d.model)}</option>`).join('')}
+            </select>
+          </div>
+          <div>
+            <label class="field-label" for="qs-collector">Your Name / ID</label>
+            <input id="qs-collector" class="input input-sm mono" type="text" value="${esc(collectorId)}" placeholder="Collector-1">
+          </div>
+        </div>
+
+        <button id="btn-qs-start" class="btn btn-primary btn-block" type="button">
+          ${activeSession ? 'Create Set &amp; Upload Sharp Photo →' : '▶ Start Session &amp; Upload Sharp Photo'}
+        </button>
       </div>
     </section>
   `;
 }
 
+function wireCollectorQuickStartEvents({ activeSession = null } = {}) {
+  document.getElementById('btn-cancel-extra-set')?.addEventListener('click', () => {
+    state.collectorShowQuickNewSet = false;
+    renderCollectorCaptureView();
+  });
+
+  viewRoot.querySelectorAll('[data-qs-bucket]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const code = btn.dataset.qsBucket;
+      state.newSetDraft.collectionBucket = code;
+      const b = BUCKET_MAP[code];
+      state.newSetDraft.subjectCategory = b ? b.defaultClientSubject : '';
+      renderCollectorCaptureView();
+    });
+  });
+
+  viewRoot.querySelectorAll('[data-qs-subject]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      state.newSetDraft.subjectCategory = btn.dataset.qsSubject;
+      renderCollectorCaptureView();
+    });
+  });
+
+  viewRoot.querySelectorAll('[data-qs-lighting]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      state.newSetDraft.lightingCategory = btn.dataset.qsLighting;
+      renderCollectorCaptureView();
+    });
+  });
+
+  document.getElementById('qs-device')?.addEventListener('change', (e) => {
+    state.newSetDraft.deviceId = e.target.value;
+  });
+
+  document.getElementById('btn-qs-start')?.addEventListener('click', async (e) => {
+    const btn = e.currentTarget;
+    const restore = setButtonLoading(btn, 'Starting Set…');
+    try {
+      const ident = getSignedInIdentity();
+      const collectorId = (document.getElementById('qs-collector')?.value || '').trim() || ident.name || 'Collector-1';
+      await db.setMetaKey('activeCollectorId', collectorId);
+
+      if (state.newSetDraft.collectionBucket === 'Architecture' && !isValidClientSubject(state.newSetDraft.subjectCategory)) {
+        state.newSetDraft.subjectCategory = 'Distant';
+      }
+
+      const devLabel = getDeviceDisplayLabel(state.newSetDraft.deviceId);
+      const clientLabel = getCaptureClientLabel();
+
+      const createdSet = await db.createSet({
+        ...state.newSetDraft,
+        createdByEmail: ident.email,
+        createdByName: collectorId,
+        deviceLabel: devLabel,
+        submittedFromClient: clientLabel
+      });
+      if (activeSession) {
+        const nextSess = {
+          ...activeSession,
+          collectorId,
+          collectorEmail: activeSession.collectorEmail || ident.email,
+          deviceId: state.newSetDraft.deviceId,
+          deviceLabel: devLabel,
+          clientDevice: clientLabel,
+          collectionBucket: state.newSetDraft.collectionBucket,
+          subjectCategory: state.newSetDraft.subjectCategory,
+          lightingCategory: state.newSetDraft.lightingCategory,
+          setIds: Array.from(new Set([...(activeSession.setIds || []), createdSet.setId]))
+        };
+        await db.setMetaKey('activeSession', nextSess);
+      } else {
+        const sessObj = {
+          id: generateUid('sess'),
+          startedAt: new Date().toISOString(),
+          collectorId,
+          collectorEmail: ident.email,
+          deviceId: state.newSetDraft.deviceId,
+          deviceLabel: devLabel,
+          clientDevice: clientLabel,
+          collectionBucket: state.newSetDraft.collectionBucket,
+          subjectCategory: state.newSetDraft.subjectCategory,
+          lightingCategory: state.newSetDraft.lightingCategory,
+          setIds: [createdSet.setId]
+        };
+        await db.setMetaKey('activeSession', sessObj);
+      }
+
+      await refreshData();
+      if (!createdSet.isDraft) state.selectedExportSetIds.add(createdSet.setId);
+      state.activeSetId = createdSet.setId;
+      state.collectorShowQuickNewSet = false;
+      showToast(`Ready! First take or upload 1 sharp photo of the main subject.`, 'pass');
+      render();
+    } finally {
+      restore();
+    }
+  });
+}
+
+function renderCollectorCaptureView() {
+  const active = state.meta?.activeSession || null;
+  const pendingSessions = state.meta?.pendingQaUploadSessionIds || [];
+  const pendingSets = state.meta?.pendingQaUploadSetIds || [];
+  const totalQueuedCount = pendingSessions.length + pendingSets.length;
+  const setMap = new Map(state.sets.map((s) => [s.setId, s]));
+
+  // Find any reviewer reshoot requests visible to collector
+  const reshootImages = state.images.filter(
+    (i) => !isImageSuperseded(i) && !i.isTestFixture && setMap.has(i.setId) && (i.qaStatus === 'Needs Reshoot' || i.qcStatus === 'Needs Re-shoot')
+  );
+
+  // Pick current set in active session if any
+  let activeSessionSet = null;
+  if (active) {
+    const sessSetIds = Array.isArray(active.setIds) ? active.setIds : [];
+    activeSessionSet =
+      (state.activeSetId && sessSetIds.includes(state.activeSetId) ? setMap.get(state.activeSetId) : null) ||
+      (sessSetIds.length > 0 ? setMap.get(sessSetIds[sessSetIds.length - 1]) : null);
+    if (activeSessionSet) {
+      state.activeSetId = activeSessionSet.setId;
+    }
+  }
+
+  const submittedCount = state.sets.filter((s) => s.submissionStatus === 'Submitted for QA').length;
+  const inProgressSets = state.sets.filter((s) => s.submissionStatus !== 'Submitted for QA');
+  const recentSubmissions = [...state.sets]
+    .sort((a, b) => String(b.updatedAt || b.createdAt || '').localeCompare(String(a.updatedAt || a.createdAt || '')))
+    .slice(0, 5);
+
+  viewRoot.innerHTML = `
+    ${reshootImages.length > 0 ? `
+      <section class="card reshoot-alert-card" aria-label="Reshoot Requests">
+        <div class="section-header" style="margin-bottom:8px;">
+          <div>
+            <h2 class="section-title" style="color:#991B1B;">Reviewer Requested Reshoot (${reshootImages.length})</h2>
+            <p class="section-subtitle" style="color:#7F1D1D;">Replace these photos so your Set can pass QA</p>
+          </div>
+        </div>
+        <div class="stack-sm">
+          ${reshootImages.slice(0, 4).map((im) => {
+            const s = setMap.get(im.setId);
+            return `
+              <div class="row-between" style="padding:8px 10px; border-radius:9px; background:#FFFFFF; border:1px solid #FECACA;">
+                <div style="min-width:0;">
+                  <div class="mono" style="font-weight:700; font-size:0.82rem;">${esc(s?.setId || im.setId)} • ${esc(im.deliveryFileName || im.originalFileName)}</div>
+                  <div style="font-size:0.76rem; color:#991B1B;">${esc(im.reshootReason || 'Please replace with a clearer variation.')}</div>
+                </div>
+                <button class="btn btn-danger btn-sm" type="button" data-col-jump-set="${esc(im.setId)}">Fix Now</button>
+              </div>
+            `;
+          }).join('')}
+        </div>
+      </section>
+    ` : ''}
+
+    ${totalQueuedCount > 0 ? `
+      <section class="preflight-banner" style="background: #FEF3C7; border-color: #F59E0B; color: #92400E;">
+        <div class="preflight-body">
+          <strong>${totalQueuedCount} upload(s) waiting for connection:</strong>
+          Your photos are saved safely on this phone and will sync automatically when online.
+        </div>
+        <button id="btn-col-retry-uploads" class="btn btn-warn btn-sm" type="button">Upload Now</button>
+      </section>
+    ` : ''}
+
+    ${active ? `
+      <section class="active-session-bar" aria-label="Active Capture Session">
+        <div class="row-between">
+          <div class="row-gap">
+            <span class="session-live-pill"><span class="session-live-dot" aria-hidden="true"></span>Session Live</span>
+            <span class="mono" style="font-weight:800; font-size:0.9rem;"><span class="session-timer-text">${esc(formatSessionElapsed(active.startedAt))}</span></span>
+            <span style="font-size:0.8rem; color:var(--ink-secondary);">${esc(active.collectorId)}${active.collectorEmail ? ` (<span class="mono">${esc(active.collectorEmail)}</span>)` : ''} • <span class="mono">${esc(active.deviceLabel || getDeviceDisplayLabel(active.deviceId))}</span></span>
+          </div>
+          <div class="row-gap">
+            <button id="btn-col-new-set-in-session" class="btn btn-secondary btn-sm" type="button">+ New Set</button>
+            <button id="btn-col-end-session" class="btn btn-danger btn-sm" type="button">Finish Session</button>
+          </div>
+        </div>
+      </section>
+
+      ${activeSessionSet && !state.collectorShowQuickNewSet
+        ? `<div id="embedded-set-workspace"></div>`
+        : renderCollectorQuickStartCardHtml({ activeSession: active })
+      }
+    ` : `
+      ${renderCollectorQuickStartCardHtml({ activeSession: null })}
+
+      <section class="card" style="margin-top: 14px;">
+        <div class="section-header" style="margin-bottom:6px;">
+          <div>
+            <h3 class="section-title">Your Submissions &amp; Devices Used</h3>
+            <p class="section-subtitle">Signed in as ${esc(getSignedInIdentity().email || getSignedInIdentity().name)} • Default phone: ${esc(getDeviceDisplayLabel(state.newSetDraft.deviceId || 'D01'))}</p>
+          </div>
+          <button id="btn-col-view-all-sets" class="btn btn-secondary btn-sm" type="button">All My Sets (${state.sets.length})</button>
+        </div>
+        <div class="collector-stat-strip">
+          <div class="stat-tile">
+            <div class="stat-tile-num">${inProgressSets.length}</div>
+            <div class="stat-tile-label">In Progress</div>
+          </div>
+          <div class="stat-tile">
+            <div class="stat-tile-num">${submittedCount}</div>
+            <div class="stat-tile-label">Submitted ✓</div>
+          </div>
+          <div class="stat-tile">
+            <div class="stat-tile-num">${state.images.filter((i) => !isImageSuperseded(i)).length}</div>
+            <div class="stat-tile-label">Total Photos</div>
+          </div>
+        </div>
+        ${recentSubmissions.length > 0 ? `
+          <div class="stack-sm" style="margin-top:12px;">
+            <div class="field-label" style="margin-bottom:2px;">Recent Submissions &amp; Capture Devices</div>
+            ${recentSubmissions.map((s) => {
+              const sImgs = state.images.filter((i) => i.setId === s.setId && !isImageSuperseded(i));
+              const sCons = state.consents.filter((c) => c.setId === s.setId || (Array.isArray(c.setIds) && c.setIds.includes(s.setId)));
+              const info = computeCollectorSessionStage(s, sImgs, sCons);
+              const bLabel = BUCKET_MAP[s.collectionBucket]?.label || s.collectionBucket;
+              const devLabel = s.deviceLabel || getDeviceDisplayLabel(s.deviceId);
+              const subEmail = s.submittedByEmail || s.createdByEmail || '';
+              return `
+                <div class="row-between" style="padding:10px 12px; border:1px solid var(--border); border-radius:10px; background:var(--surface-subtle);">
+                  <div style="min-width:0;">
+                    <div class="row-gap" style="gap:6px; align-items:center;">
+                      <strong style="font-size:0.86rem;">${esc(bLabel)} • <span class="mono">${esc(s.setId)}</span></strong>
+                      <span class="badge ${info.submissionStatus === 'Submitted for QA' ? 'badge-pass' : 'badge-info'}">${esc(info.submissionStatus)}</span>
+                    </div>
+                    <div style="font-size:0.75rem; color:var(--ink-secondary); margin-top:3px;">
+                      ${info.eligibleTotal}/${info.targetTotal} photos • ${info.hasSharpReference ? 'Sharp OK' : 'Need sharp photo'}${subEmail ? ` • ${esc(subEmail)}` : ''}
+                    </div>
+                    <div style="margin-top:5px;">
+                      <span class="device-pill">Device: ${esc(devLabel)}</span>
+                    </div>
+                  </div>
+                  <button class="btn btn-primary btn-sm" type="button" data-col-jump-set="${esc(s.setId)}">${info.submissionStatus === 'Submitted for QA' ? 'View' : 'Continue'}</button>
+                </div>
+              `;
+            }).join('')}
+          </div>
+        ` : ''}
+      </section>
+    `}
+  `;
+
+  viewRoot.querySelectorAll('[data-col-jump-set]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      state.activeSetId = btn.dataset.colJumpSet;
+      state.tab = 'sets';
+      render();
+    });
+  });
+
+  document.getElementById('btn-col-retry-uploads')?.addEventListener('click', async (e) => {
+    const restore = setButtonLoading(e.currentTarget, 'Uploading…');
+    try {
+      await retryPendingQaUploads({ silent: false });
+      render();
+    } finally {
+      restore();
+    }
+  });
+
+  document.getElementById('btn-col-view-all-sets')?.addEventListener('click', () => setActiveTab('sets'));
+
+  document.getElementById('btn-col-new-set-in-session')?.addEventListener('click', () => {
+    state.collectorShowQuickNewSet = true;
+    renderCollectorCaptureView();
+  });
+
+  document.getElementById('btn-col-end-session')?.addEventListener('click', openEndSessionModal);
+
+  if (active && activeSessionSet && !state.collectorShowQuickNewSet) {
+    const mount = document.getElementById('embedded-set-workspace');
+    if (mount) {
+      renderCollectorSetWorkspaceInto(mount, activeSessionSet, { embeddedInCapture: true });
+    }
+  } else {
+    wireCollectorQuickStartEvents({ activeSession: active });
+  }
+}
+
+function renderCollectorSetsList() {
+  const imgMap = getImagesBySetMap();
+  const conMap = getConsentsBySetMap();
+
+  const items = state.sets.map((set) => {
+    const imgs = imgMap.get(set.setId) || [];
+    const cons = conMap.get(set.setId) || [];
+    const stageInfo = computeCollectorSessionStage(set, imgs, cons);
+    return { set, imgs, cons, stageInfo };
+  });
+
+  const filtered = items.filter(({ set, stageInfo }) => {
+    if (state.collectorSetFilter === 'progress') {
+      return stageInfo.submissionStatus !== 'Submitted for QA' && stageInfo.blockerCount === 0;
+    }
+    if (state.collectorSetFilter === 'fix') {
+      return stageInfo.blockerCount > 0 || stageInfo.workflow.flaggedItems.some((f) => f.severity === 'blocker');
+    }
+    if (state.collectorSetFilter === 'submitted') {
+      return stageInfo.submissionStatus === 'Submitted for QA';
+    }
+    return true;
+  });
+
+  viewRoot.innerHTML = `
+    <div class="card">
+      <div class="section-header">
+        <div>
+          <h2 class="section-title">My Photo Sets (${state.sets.length})</h2>
+          <p class="section-subtitle">Tap any Set to upload or review photos • Signed in as <span class="mono">${esc(getSignedInIdentity().email || getSignedInIdentity().name)}</span></p>
+        </div>
+        <button id="btn-col-sets-new" class="btn btn-primary btn-sm" type="button">+ New Set</button>
+      </div>
+
+      <div class="filter-row">
+        ${[
+          ['all', `All (${items.length})`],
+          ['progress', 'In Progress'],
+          ['fix', 'Needs Fix'],
+          ['submitted', 'Submitted ✓']
+        ].map(([k, lbl]) => `
+          <button class="pill-btn ${state.collectorSetFilter === k ? 'active' : ''}" type="button" data-col-set-filter="${k}">${esc(lbl)}</button>
+        `).join('')}
+      </div>
+    </div>
+
+    ${filtered.length === 0 ? `
+      <div class="card empty-state" style="margin-top:14px;">
+        <p style="margin:0 0 10px; font-weight:700; color:var(--ink);">No Sets here yet</p>
+        <p style="margin:0 0 14px; font-size:0.84rem;">Start a capture session to shoot 1 sharp photo + blurred variations.</p>
+        <button id="btn-col-empty-capture" class="btn btn-primary" type="button">Go to Capture</button>
+      </div>
+    ` : `
+      <div class="sets-grid" style="margin-top:14px;">
+        ${filtered.map(({ set, imgs, stageInfo }) => {
+          const thumbId = stageInfo.sharpRefItem?.imageId || stageInfo.blurItems[0]?.imageId || null;
+          const thumb = thumbId ? state.thumbnails.get(thumbId) : null;
+          const bucketLabel = BUCKET_MAP[set.collectionBucket]?.label || set.collectionBucket || 'Photo Set';
+          const pct = Math.min(100, Math.round((stageInfo.eligibleTotal / stageInfo.targetTotal) * 100));
+          const devLabel = set.deviceLabel || getDeviceDisplayLabel(set.deviceId);
+          const subEmail = set.submittedByEmail || set.createdByEmail || '';
+          const exifModel = imgs.find((im) => !isImageSuperseded(im) && im.exif?.model)?.exif?.model || '';
+
+          let badgeCls = 'badge-warn';
+          let badgeText = 'Step 1: Need Sharp Photo';
+          if (stageInfo.submissionStatus === 'Submitted for QA') {
+            badgeCls = 'badge-pass';
+            badgeText = 'Submitted ✓';
+          } else if (stageInfo.submissionStatus === 'Queued for upload') {
+            badgeCls = 'badge-warn';
+            badgeText = 'Queued for Upload';
+          } else if (stageInfo.blockerCount > 0) {
+            badgeCls = 'badge-danger';
+            badgeText = `${stageInfo.blockerCount} Issue(s) to Fix`;
+          } else if (stageInfo.readyToSubmit) {
+            badgeCls = 'badge-pass';
+            badgeText = 'Ready to Submit';
+          } else if (stageInfo.hasSharpReference) {
+            badgeCls = 'badge-info';
+            badgeText = `Step 2: Add Blur (${stageInfo.blurCount}/${stageInfo.minBlurNeeded})`;
+          }
+
+          return `
+            <article class="set-card" tabindex="0" data-col-open-set="${esc(set.setId)}">
+              <div class="row-between" style="flex-wrap:nowrap;">
+                <div class="row-gap" style="flex-wrap:nowrap; min-width:0;">
+                  <div class="set-thumb-mini" ${thumbId ? `data-cloud-thumb-slot="${esc(thumbId)}"` : ''}>
+                    ${thumb ? `<img src="${thumb}" alt="Set preview">` : '<span>SET</span>'}
+                  </div>
+                  <div style="min-width:0;">
+                    <div style="font-weight:700; font-size:0.9rem; word-break:break-word;">${esc(bucketLabel)}</div>
+                    <div class="mono" style="font-size:0.75rem; color:var(--ink-muted);">${esc(set.setId)} • ${esc(set.lightingCategory)} • ${esc(set.deviceId)}</div>
+                    <div style="font-size:0.74rem; color:#0369A1; font-weight:600; margin-top:2px;">
+                      Device: ${esc(devLabel)}${exifModel ? ` • Camera: ${esc(exifModel)}` : ''}
+                    </div>
+                    ${subEmail ? `<div class="mono" style="font-size:0.71rem; color:var(--ink-muted);">Submitted by ${esc(subEmail)}</div>` : ''}
+                  </div>
+                </div>
+                <span class="badge ${badgeCls}">${esc(badgeText)}</span>
+              </div>
+              <div>
+                <div class="row-between" style="font-size:0.77rem; color:var(--ink-secondary); margin-bottom:4px;">
+                  <span>${stageInfo.hasSharpReference ? '1 Sharp' : '0 Sharp'} + ${stageInfo.blurCount} Blur (${stageInfo.eligibleTotal}/${stageInfo.targetTotal} total)</span>
+                  <span class="mono">${pct}%</span>
+                </div>
+                <div class="progress-track">
+                  <div class="progress-fill ${stageInfo.readyToSubmit || stageInfo.submissionStatus === 'Submitted for QA' ? 'pass' : ''}" style="width:${pct}%"></div>
+                </div>
+              </div>
+            </article>
+          `;
+        }).join('')}
+      </div>
+    `}
+  `;
+
+  document.getElementById('btn-col-sets-new')?.addEventListener('click', () => {
+    state.collectorShowQuickNewSet = true;
+    setActiveTab('capture');
+  });
+  document.getElementById('btn-col-empty-capture')?.addEventListener('click', () => setActiveTab('capture'));
+
+  viewRoot.querySelectorAll('[data-col-set-filter]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      state.collectorSetFilter = btn.dataset.colSetFilter;
+      renderCollectorSetsList();
+    });
+  });
+
+  viewRoot.querySelectorAll('[data-col-open-set]').forEach((card) => {
+    const open = () => {
+      state.activeSetId = card.dataset.colOpenSet;
+      render();
+    };
+    card.addEventListener('click', open);
+    card.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' || e.key === ' ') {
+        e.preventDefault();
+        open();
+      }
+    });
+  });
+
+  hydrateMissingRemoteThumbnails(state.images);
+}
+
+function renderCollectorGuideAndPhoneView() {
+  const guideHtml = buildShootingGuideHtml({
+    bucketCode: state.newSetDraft.collectionBucket,
+    lightingCode: state.newSetDraft.lightingCategory,
+    selectedImageType: state.collectorGuideType || 'Sharp'
+  }).replace('<button id="btn-close-modal" class="btn btn-ghost btn-sm" type="button">Close</button>', '');
+
+  viewRoot.innerHTML = `
+    <div class="card">
+      <div class="section-header">
+        <div>
+          <h2 class="section-title">My Smartphone (${state.devices.length})</h2>
+          <p class="section-subtitle">Select or register the phone you are shooting with</p>
+        </div>
+      </div>
+
+      <div class="chip-grid">
+        ${state.devices.map((d) => `
+          <button type="button" class="chip-option ${state.newSetDraft.deviceId === d.deviceId ? 'selected' : ''}" data-col-pick-device="${esc(d.deviceId)}">
+            <span class="chip-code mono">${esc(d.deviceId)}</span>
+            <span class="chip-desc">${esc(d.manufacturer)} ${esc(d.model)}</span>
+          </button>
+        `).join('')}
+      </div>
+
+      <form id="form-col-add-phone" class="controls-grid" style="margin-top:12px; padding-top:12px; border-top:1px solid var(--border); align-items:end;">
+        <div>
+          <label class="field-label" for="col-phone-mfg">Brand</label>
+          <input id="col-phone-mfg" class="input input-sm" type="text" required placeholder="Apple, Samsung, Google">
+        </div>
+        <div>
+          <label class="field-label" for="col-phone-model">Phone Model</label>
+          <input id="col-phone-model" class="input input-sm" type="text" required placeholder="iPhone 15 Pro">
+        </div>
+        <div>
+          <button class="btn btn-primary btn-sm btn-block" type="submit">+ Add Phone</button>
+        </div>
+      </form>
+    </div>
+
+    <div class="card" style="margin-top:14px;">
+      ${guideHtml}
+    </div>
+  `;
+
+  viewRoot.querySelectorAll('[data-col-pick-device]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      state.newSetDraft.deviceId = btn.dataset.colPickDevice;
+      showToast(`Default phone set to ${btn.dataset.colPickDevice}.`, 'pass', 1800);
+      renderCollectorGuideAndPhoneView();
+    });
+  });
+
+  document.getElementById('form-col-add-phone')?.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const mfg = document.getElementById('col-phone-mfg').value.trim();
+    const model = document.getElementById('col-phone-model').value.trim();
+    if (!mfg || !model) return;
+    const nextNum = state.devices.reduce((max, d) => {
+      const m = String(d.deviceId).match(/^D(\d+)$/i);
+      return m ? Math.max(max, Number(m[1])) : max;
+    }, 0) + 1;
+    const deviceId = `D${String(nextNum).padStart(2, '0')}`;
+    await db.saveDevice({ deviceId, manufacturer: mfg, model });
+    state.newSetDraft.deviceId = deviceId;
+    await refreshData();
+    showToast(`Added ${deviceId} (${mfg} ${model}).`, 'pass');
+    renderCollectorGuideAndPhoneView();
+  });
+
+  viewRoot.querySelectorAll('[data-guide-type]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      state.collectorGuideType = btn.dataset.guideType;
+      renderCollectorGuideAndPhoneView();
+    });
+  });
+}
+
+function renderCollectorSetWorkspace(setId) {
+  const set = state.sets.find((s) => s.setId === setId);
+  if (!set) {
+    state.activeSetId = null;
+    renderCollectorSetsList();
+    return;
+  }
+  renderCollectorSetWorkspaceInto(viewRoot, set, { embeddedInCapture: false });
+}
+
+function renderCollectorSetWorkspaceInto(container, set, { embeddedInCapture = false } = {}) {
+  const setImages = state.images.filter((i) => i.setId === set.setId);
+  const setConsents = state.consents.filter(
+    (c) => c.setId === set.setId || (Array.isArray(c.setIds) && c.setIds.includes(set.setId))
+  );
+  const stageInfo = computeCollectorSessionStage(set, setImages, setConsents);
+  const workflow = stageInfo.workflow;
+  const validation = workflow.validation;
+  const bucketLabel = BUCKET_MAP[set.collectionBucket]?.label || set.collectionBucket || 'Photo Set';
+  const sharpRefItem = stageInfo.sharpRefItem;
+  const sharpImg = sharpRefItem?.image || null;
+  const sharpThumb = sharpImg ? state.thumbnails.get(sharpImg.id) : null;
+  const blurItems = stageInfo.blurItems;
+  const activeItems = (validation.computedNames || []).filter((i) => !i.superseded && !i.testFixture);
+  const uncheckedJpgs = activeItems.filter((it) => it.deliveryJpeg && !it.image?.aiAnalysis);
+  const isSubmitting = state.submittingSetId === set.setId;
+  const subStatus = stageInfo.submissionStatus;
+  const step2Unlocked = stageInfo.hasSharpReference || blurItems.length > 0;
+  const step3Ready = stageInfo.readyToSubmit;
+
+  const s1Class = stageInfo.hasSharpReference ? 'is-done' : 'is-active';
+  const s2Class = stageInfo.eligibleTotal >= stageInfo.minTotalNeeded
+    ? 'is-done'
+    : (stageInfo.hasSharpReference ? 'is-active' : '');
+  const s3Class = subStatus === 'Submitted for QA'
+    ? 'is-done'
+    : (stageInfo.eligibleTotal >= stageInfo.minTotalNeeded ? 'is-active' : '');
+
+  container.innerHTML = `
+    <div class="card">
+      <div class="row-between">
+        <div class="row-gap">
+          ${!embeddedInCapture ? `<button id="btn-col-back-sets" class="btn btn-secondary btn-sm" type="button">← My Sets</button>` : ''}
+          <div>
+            <h2 class="section-title">${esc(bucketLabel)} <span class="mono" style="font-size:0.86rem; color:var(--ink-muted);">• ${esc(set.setId)}</span></h2>
+            <p class="section-subtitle">${esc(set.subjectCategory || 'Hold')} • ${esc(set.lightingCategory)} • ${esc(set.deviceId)}</p>
+          </div>
+        </div>
+        <div class="row-gap">
+          <button id="btn-col-guide" class="btn btn-secondary btn-sm" type="button">Guide</button>
+          <button id="btn-col-edit-set" class="btn btn-secondary btn-sm" type="button">Edit</button>
+        </div>
+      </div>
+
+      <div class="session-stage-bar" aria-label="3-Step Capture Progress">
+        <div class="stage-pill ${s1Class}">
+          <div class="stage-pill-title"><span class="stage-pill-num">${stageInfo.hasSharpReference ? '✓' : '1'}</span><span>Sharp Subject</span></div>
+          <div class="stage-pill-sub">${stageInfo.hasSharpReference ? '1 sharp ref saved' : 'Submit sharp first'}</div>
+        </div>
+        <div class="stage-pill ${s2Class}">
+          <div class="stage-pill-title"><span class="stage-pill-num">${stageInfo.eligibleTotal >= stageInfo.minTotalNeeded ? '✓' : '2'}</span><span>Blur Effects</span></div>
+          <div class="stage-pill-sub">${stageInfo.blurCount}/${stageInfo.minBlurNeeded}+ added (${stageInfo.distinctBlurTypesCount} types)</div>
+        </div>
+        <div class="stage-pill ${s3Class}">
+          <div class="stage-pill-title"><span class="stage-pill-num">${subStatus === 'Submitted for QA' ? '✓' : '3'}</span><span>Review &amp; Submit</span></div>
+          <div class="stage-pill-sub">${subStatus === 'Submitted for QA' ? 'Uploaded ✓' : (step3Ready ? 'Ready to submit' : 'Finish steps 1–2')}</div>
+        </div>
+      </div>
+    </div>
+
+    <!-- STEP 1: SHARP SUBJECT PHOTO FIRST -->
+    <section class="card" style="margin-top:14px;" aria-label="Step 1 Sharp Subject Photo">
+      <div class="section-header" style="margin-bottom:8px;">
+        <div>
+          <h3 class="section-title">Step 1: Sharp Photo of Main Subject</h3>
+          <p class="section-subtitle">Take or upload <strong>1 crisp, clear photo</strong> with your subject sharp and in focus first.</p>
+        </div>
+        <span class="badge ${stageInfo.hasSharpReference ? 'badge-pass' : 'badge-info'}">${stageInfo.hasSharpReference ? 'Verified ✓' : 'Required First'}</span>
+      </div>
+
+      ${!sharpRefItem ? `
+        <div id="col-sharp-dropzone" class="sharp-ref-drop-card">
+          <div style="font-weight:700; font-size:0.94rem;">Upload Your Sharp Main Subject Photo</div>
+          <p style="margin:4px 0 12px; font-size:0.8rem; color:var(--ink-secondary);">
+            Auto-tagged as <span class="mono">T01_Sharp</span>. Keep iPhone on <strong>Options → Format: Current</strong> or pick via <strong>Files</strong>.
+          </p>
+          <div class="row-gap" style="justify-content:center;">
+            <button id="btn-col-upload-sharp-photos" class="btn btn-primary" type="button">Upload Sharp Photo</button>
+            <button id="btn-col-upload-sharp-files" class="btn btn-secondary" type="button">From Files</button>
+          </div>
+        </div>
+      ` : `
+        <div class="sharp-ref-pinned-bar">
+          <div class="sharp-ref-pinned-main">
+            <div class="sharp-ref-thumb-box" data-cloud-thumb-slot="${esc(sharpImg.id)}" data-open-lightbox="${esc(sharpImg.id)}" title="Tap to preview full resolution">
+              ${sharpThumb ? `<img src="${sharpThumb}" alt="Sharp Reference">` : thumbPlaceholderHtml(sharpImg)}
+              <div class="photo-ai-overlay" data-ai-card-overlay="${esc(sharpImg.id)}" hidden>
+                <span class="spinner spinner-sm" aria-hidden="true"></span>
+                <span>AI Checking…</span>
+              </div>
+            </div>
+            <div style="min-width:0;">
+              <div class="mono" style="font-weight:700; font-size:0.86rem; word-break:break-all;">${esc(sharpRefItem.fileName || sharpImg.originalFileName)}</div>
+              <div class="row-gap" style="margin-top:4px; gap:5px;">
+                <span class="badge badge-sharp-ref">★ Sharp Reference</span>
+                <span class="badge ${sharpImg.exif?.status === 'OK' ? 'badge-pass' : 'badge-warn'}">${sharpImg.exif?.status === 'OK' ? 'EXIF OK' : `EXIF ${sharpImg.exif?.status || 'Warn'}`}</span>
+                ${sharpImg.aiAnalysis ? `<span class="badge badge-ai">AI Sharpness ${sharpImg.aiAnalysis.sharpnessScore ?? '—'}</span>` : ''}
+              </div>
+              ${sharpImg.aiAnalysis && (sharpImg.aiAnalysis.tf !== 'T' || sharpImg.aiAnalysis.fitsSetSubject === false) ? `
+                <div style="margin-top:5px; font-size:0.76rem; color:#92400E; font-weight:600;">
+                  AI Notice: ${esc(sharpImg.aiAnalysis.fitsSetSubject === false ? (sharpImg.aiAnalysis.subjectFitReason || 'May not match assigned category.') : 'This reference looks slightly soft — replace if you have a sharper shot.')}
+                </div>
+              ` : ''}
+            </div>
+          </div>
+          <div class="row-gap">
+            <button id="btn-col-replace-sharp" class="btn btn-secondary btn-sm" type="button">Replace Sharp Photo</button>
+          </div>
+        </div>
+      `}
+      <input id="input-col-sharp-photos" type="file" accept="image/jpeg,image/heic,image/heif,.jpg,.jpeg,.heic,.heif" class="sr-only">
+      <input id="input-col-sharp-files" type="file" class="sr-only">
+    </section>
+
+    <!-- STEP 2: REQUIRED BLURRED EFFECTS -->
+    <section class="card ${!step2Unlocked ? 'step-locked-card' : ''}" style="margin-top:14px;" aria-label="Step 2 Required Blurred Effects">
+      <div class="section-header" style="margin-bottom:8px;">
+        <div>
+          <h3 class="section-title">Step 2: Required Blurred Effects (${stageInfo.blurCount}/${stageInfo.minBlurNeeded}+)</h3>
+          <p class="section-subtitle">
+            ${step2Unlocked
+              ? `Shoot natural blurred variations of the same scene (min ${stageInfo.minBlurNeeded} blurred + 1 sharp = 5 total; target 8 total). Try at least 2–3 different effects.`
+              : 'Upload your sharp photo in Step 1 first to unlock blurred effect uploads.'}
+          </p>
+        </div>
+        <span class="badge ${stageInfo.blurCount >= stageInfo.minBlurNeeded ? 'badge-pass' : 'badge-info'}">
+          ${stageInfo.eligibleTotal}/${stageInfo.targetTotal} Photos
+        </span>
+      </div>
+
+      ${!step2Unlocked ? `
+        <div style="padding:12px; border-radius:10px; border:1px dashed var(--border-strong); text-align:center; font-size:0.82rem; color:var(--ink-secondary);">
+          Complete Step 1 above first, or <button id="btn-col-unlock-batch" class="btn btn-ghost btn-sm" type="button" style="text-decoration:underline; min-height:28px; padding:2px 6px;">import all photos in one batch</button>.
+        </div>
+      ` : `
+        <div>
+          <div class="progress-track" style="margin-bottom:10px;">
+            <div class="progress-fill ${stageInfo.eligibleTotal >= stageInfo.minTotalNeeded ? 'pass' : ''}" style="width:${Math.min(100, Math.round((stageInfo.eligibleTotal / stageInfo.targetTotal) * 100))}%"></div>
+          </div>
+
+          <div class="row-between" style="margin-bottom:6px;">
+            <span style="font-size:0.78rem; font-weight:700; color:var(--ink-secondary);">
+              Tap an effect to upload directly into that tag:
+            </span>
+            <button id="btn-col-batch-blur-upload" class="btn btn-secondary btn-sm" type="button">
+              Upload Multiple Blur Photos${state.geminiServerEnabled ? ' (AI Auto-Tag)' : ''}
+            </button>
+          </div>
+
+          <div class="blur-slots-grid">
+            ${[...REQUIRED_BLUR_EFFECTS, ...OPTIONAL_CAPTURE_EFFECTS].map((eff) => {
+              const cnt = stageInfo.effectCounts[eff.code] || 0;
+              return `
+                <div class="blur-slot-card ${cnt > 0 ? 'is-covered' : (eff.core ? 'is-core' : '')}">
+                  <div class="row-between" style="gap:6px;">
+                    <strong style="font-size:0.84rem;">${esc(eff.label)}</strong>
+                    ${cnt > 0
+                      ? `<span class="badge badge-pass">✓ ${cnt}</span>`
+                      : (eff.core ? '<span class="badge badge-info" style="font-size:0.65rem;">Recommended</span>' : '<span class="badge badge-neutral" style="font-size:0.65rem;">Optional</span>')}
+                  </div>
+                  <div class="blur-slot-tip">${esc(eff.tip)}</div>
+                  <div>
+                    <button class="btn ${cnt > 0 ? 'btn-secondary' : 'btn-primary'} btn-sm btn-block" type="button" data-col-slot-upload="${esc(eff.code)}">
+                      + Add ${esc(eff.label)}
+                    </button>
+                  </div>
+                </div>
+              `;
+            }).join('')}
+          </div>
+
+          ${blurItems.length > 0 ? `
+            <div class="collector-blur-grid">
+              ${blurItems.map((it) => {
+                const im = it.image;
+                const thumb = state.thumbnails.get(im.id);
+                const hasIssue = it.errors.length > 0 || im.qaStatus === 'Needs Reshoot';
+                const aiDiff = Boolean(im.aiSuggestionDiffers && im.aiAnalysis && im.aiAnalysis.imageType !== it.imageType);
+                return `
+                  <div class="collector-blur-tile ${hasIssue ? 'has-issue' : ''}">
+                    <div class="collector-blur-media" data-cloud-thumb-slot="${esc(im.id)}" data-open-lightbox="${esc(im.id)}">
+                      ${thumb ? `<img src="${thumb}" alt="${esc(it.fileName)}">` : thumbPlaceholderHtml(im)}
+                      <div class="photo-ai-overlay" data-ai-card-overlay="${esc(im.id)}" hidden>
+                        <span class="spinner spinner-sm" aria-hidden="true"></span>
+                        <span>AI Checking…</span>
+                      </div>
+                    </div>
+                    <div class="row-between" style="gap:4px;">
+                      <span class="badge ${it.tf === 'T' ? 'badge-pass' : 'badge-info'}" style="font-size:0.66rem;">
+                        ${esc(it.tf || '?')} • ${esc(it.imageType || 'Untagged')}${it.bokehStrength ? ' ' + esc(it.bokehStrength) : ''}
+                      </span>
+                      <span class="mono" style="font-size:0.68rem; color:var(--ink-muted);">${esc(it.sequenceCode)}</span>
+                    </div>
+                    ${it.imageType === 'Bokeh' ? `
+                      <div class="row-gap" style="gap:4px;">
+                        <select class="select select-sm" style="min-height:30px; font-size:0.72rem;" data-col-bokeh-str="${esc(im.id)}">
+                          <option value="">Strength?</option>
+                          ${BOKEH_STRENGTHS.map((s) => `<option value="${s}" ${im.bokehStrength === s ? 'selected' : ''}>${s}</option>`).join('')}
+                        </select>
+                        <select class="select select-sm" style="min-height:30px; font-size:0.72rem;" data-col-bokeh-src="${esc(im.id)}">
+                          <option value="">Source?</option>
+                          ${BOKEH_SOURCES.map((s) => `<option value="${s.code}" ${im.bokehSource === s.code ? 'selected' : ''}>${s.code}</option>`).join('')}
+                        </select>
+                      </div>
+                    ` : ''}
+                    ${aiDiff ? `
+                      <div class="ai-suggest-chip">
+                        <span>AI suggests: <strong>${esc(im.aiAnalysis.imageType)}</strong></span>
+                        <div class="row-gap" style="gap:4px;">
+                          <button class="btn btn-primary btn-sm" style="min-height:26px; padding:2px 8px; font-size:0.7rem;" type="button" data-col-apply-ai="${esc(im.id)}">Apply</button>
+                          <button class="btn btn-ghost btn-sm" style="min-height:26px; padding:2px 8px; font-size:0.7rem;" type="button" data-col-keep-mine="${esc(im.id)}">Keep Mine</button>
+                        </div>
+                      </div>
+                    ` : ''}
+                    <div class="row-between" style="margin-top:auto; gap:4px;">
+                      <button class="btn btn-secondary btn-sm" style="min-height:30px; padding:3px 8px; font-size:0.72rem;" type="button" data-col-replace-img="${esc(im.id)}">Replace</button>
+                      <button class="btn btn-danger btn-sm" style="min-height:30px; padding:3px 8px; font-size:0.72rem;" type="button" data-col-remove-img="${esc(im.id)}">Remove</button>
+                    </div>
+                    <input type="file" accept="image/jpeg,.jpg,.jpeg" class="sr-only" data-col-replace-input="${esc(im.id)}">
+                  </div>
+                `;
+              }).join('')}
+            </div>
+          ` : ''}
+        </div>
+      `}
+      <input id="input-col-slot-photos" type="file" multiple accept="image/jpeg,image/heic,image/heif,.jpg,.jpeg,.heic,.heif" class="sr-only">
+    </section>
+
+    <!-- STEP 3: REVIEW & SUBMIT SET -->
+    <section class="card" style="margin-top:14px;" aria-label="Step 3 Review and Submit">
+      <div class="section-header" style="margin-bottom:8px;">
+        <div>
+          <h3 class="section-title">Step 3: Check &amp; Submit Set</h3>
+          <p class="section-subtitle">
+            ${subStatus === 'Submitted for QA'
+              ? `Submitted for QA (${activeItems.length} photos uploaded).`
+              : (step3Ready ? 'Everything looks good! Tap Submit Set for QA below.' : `Complete Step 1 (Sharp) & Step 2 (${stageInfo.minBlurNeeded}+ blurred) and clear any issues.`)}
+          </p>
+        </div>
+        ${state.geminiServerEnabled && activeItems.length > 0 ? `
+          <button id="btn-col-ai-check-unchecked" class="btn btn-secondary btn-sm" type="button" ${uncheckedJpgs.length === 0 || state.aiBusy ? 'disabled' : ''}>
+            ${state.aiBusy ? 'AI Checking…' : (uncheckedJpgs.length > 0 ? `AI Check (${uncheckedJpgs.length})` : 'AI Checked ✓')}
+          </button>
+        ` : ''}
+      </div>
+
+      ${stageInfo.consentNeeded ? `
+        <div class="row-between" style="margin-bottom:10px; padding:10px 12px; border-radius:10px; border:1px solid ${stageInfo.consentSatisfied ? '#86EFAC' : '#FCD34D'}; background:${stageInfo.consentSatisfied ? 'var(--pass-soft)' : 'var(--warn-soft)'};">
+          <span style="font-size:0.82rem; font-weight:600; color:${stageInfo.consentSatisfied ? 'var(--pass)' : '#92400E'};">
+            ${stageInfo.consentSatisfied ? `✓ Anonymous consent signed (${setConsents.length})` : 'People or pets detected — signed anonymous consent required before submitting.'}
+          </span>
+          <button id="btn-col-consent" class="btn ${stageInfo.consentSatisfied ? 'btn-secondary' : 'btn-warn'} btn-sm" type="button">
+            ${stageInfo.consentSatisfied ? `View Consent (${setConsents.length})` : 'Sign Consent'}
+          </button>
+        </div>
+      ` : ''}
+
+      ${workflow.flaggedItems.length > 0 ? `
+        <div class="stack-sm" style="margin-bottom:12px;">
+          <strong style="font-size:0.84rem; color:${workflow.blockingFlags.length > 0 ? 'var(--danger)' : '#92400E'};">
+            ${workflow.blockingFlags.length > 0 ? `${workflow.blockingFlags.length} Issue(s) Need Fixing:` : 'Notes for QA Review:'}
+          </strong>
+          ${workflow.flaggedItems.map((f) => {
+            const it = f.item;
+            const img = it.image;
+            return `
+              <div class="flagged-item-card ${f.blocksSubmission ? 'is-blocker' : ''}">
+                <div style="min-width:0; flex:1 1 200px;">
+                  <div class="mono" style="font-weight:700; font-size:0.8rem;">${esc(it.fileName || img.originalFileName)}</div>
+                  <div style="font-size:0.76rem; color:${f.blocksSubmission ? 'var(--danger)' : '#92400E'};">
+                    ${f.reasons.map((r) => esc(r)).join(' • ')}
+                  </div>
+                </div>
+                <div class="row-gap" style="gap:5px;">
+                  <button class="btn btn-secondary btn-sm" type="button" data-col-flag-replace="${esc(img.id)}">Replace</button>
+                  <button class="btn ${f.escalatedToQa ? 'btn-pass' : 'btn-primary'} btn-sm" type="button" data-col-flag-qa="${esc(img.id)}">
+                    ${f.escalatedToQa ? 'Sent to QA ✓' : 'Let QA Decide'}
+                  </button>
+                  <button class="btn ${f.offSubject ? 'btn-danger' : 'btn-secondary'} btn-sm" type="button" data-col-flag-del="${esc(img.id)}">Delete</button>
+                </div>
+              </div>
+            `;
+          }).join('')}
+        </div>
+      ` : ''}
+
+      ${subStatus === 'Submitted for QA' ? `
+        <div style="padding:12px; border-radius:11px; background:var(--pass-soft); border:1px solid #86EFAC; color:var(--pass); font-size:0.84rem; font-weight:600; margin-bottom:10px;">
+          ✓ Submitted! <span class="mono">${esc(validation.folderName)}</span> (${activeItems.length} photo(s)) uploaded for QA.
+        </div>
+        <div class="row-gap">
+          <button id="btn-col-next-set" class="btn btn-primary" type="button">+ Start Next Set</button>
+          <button id="btn-col-finish-session" class="btn btn-secondary" type="button">Finish Session</button>
+          <button id="btn-col-submit-set" class="btn btn-secondary btn-sm" type="button" ${!step3Ready || isSubmitting ? 'disabled' : ''}>Re-Upload Changes</button>
+        </div>
+      ` : `
+        <button id="btn-col-submit-set" class="btn ${step3Ready ? 'btn-pass' : 'btn-secondary'} btn-block" type="button" ${!step3Ready || isSubmitting ? 'disabled' : ''}>
+          ${isSubmitting ? 'Uploading Originals…' : 'Submit Set for QA'}
+        </button>
+      `}
+
+      ${activeItems.length > 0 ? `
+        <details class="details-box" style="margin-top:12px;">
+          <summary>Edit Individual Photo Labels (${activeItems.length})</summary>
+          <div class="stack-sm" style="margin-top:8px;">
+            ${activeItems.map((it) => `
+              <div class="row-between" style="padding:8px 10px; border:1px solid var(--border); border-radius:9px; background:#FFFFFF;">
+                <span class="mono" style="font-size:0.76rem; font-weight:700; word-break:break-all;">${esc(it.fileName)}</span>
+                <div class="row-gap" style="gap:6px;">
+                  <button type="button" class="btn btn-sm ${it.tf === 'T' ? 'btn-pass' : 'btn-secondary'}" data-col-manual-tf="${esc(it.imageId)}" data-val="${it.tf === 'T' ? 'F' : 'T'}">
+                    ${esc(it.tf || '?')}
+                  </button>
+                  <select class="select select-sm" style="width:auto;" data-col-manual-type="${esc(it.imageId)}">
+                    ${IMAGE_TYPES.map((t) => `<option value="${t.code}" ${it.imageType === t.code ? 'selected' : ''}>${t.code}</option>`).join('')}
+                  </select>
+                </div>
+              </div>
+            `).join('')}
+          </div>
+        </details>
+      ` : ''}
+    </section>
+  `;
+
+  // Wire Collector Set Workspace Events
+  document.getElementById('btn-col-back-sets')?.addEventListener('click', () => {
+    state.activeSetId = null;
+    render();
+  });
+  document.getElementById('btn-col-guide')?.addEventListener('click', () => {
+    openShootingGuideModal({
+      bucketCode: set.collectionBucket || 'FoodDaily',
+      lightingCode: set.lightingCategory || 'Daylight',
+      setFolderName: computeSetFolderName(set)
+    });
+  });
+  document.getElementById('btn-col-edit-set')?.addEventListener('click', () => openEditSetModal(set, { allowDelete: true }));
+  document.getElementById('btn-col-consent')?.addEventListener('click', () => openConsentModal(set));
+
+  // Step 1 sharp upload & replace
+  const sharpPhotoInput = document.getElementById('input-col-sharp-photos');
+  const sharpFileInput = document.getElementById('input-col-sharp-files');
+  const triggerSharpPicker = () => sharpPhotoInput?.click();
+  document.getElementById('btn-col-upload-sharp-photos')?.addEventListener('click', triggerSharpPicker);
+  document.getElementById('btn-col-upload-sharp-files')?.addEventListener('click', () => sharpFileInput?.click());
+  document.getElementById('btn-col-replace-sharp')?.addEventListener('click', triggerSharpPicker);
+
+  const handleSharpFiles = async (files) => {
+    if (!files?.length) return;
+    await handleFileImports(set, [files[0]], { slotType: 'Sharp', autoCheckOverride: true });
+  };
+  sharpPhotoInput?.addEventListener('change', (e) => {
+    handleSharpFiles(e.target.files);
+    e.target.value = '';
+  });
+  sharpFileInput?.addEventListener('change', (e) => {
+    handleSharpFiles(e.target.files);
+    e.target.value = '';
+  });
+
+  const sharpDrop = document.getElementById('col-sharp-dropzone');
+  sharpDrop?.addEventListener('dragover', (e) => { e.preventDefault(); sharpDrop.classList.add('drag-over'); });
+  sharpDrop?.addEventListener('dragleave', () => sharpDrop.classList.remove('drag-over'));
+  sharpDrop?.addEventListener('drop', (e) => {
+    e.preventDefault();
+    sharpDrop.classList.remove('drag-over');
+    if (e.dataTransfer?.files?.length) handleSharpFiles(e.dataTransfer.files);
+  });
+
+  // Step 2 targeted blur slot upload & batch upload
+  const slotInput = document.getElementById('input-col-slot-photos');
+  document.getElementById('btn-col-unlock-batch')?.addEventListener('click', () => {
+    state.collectorUploadSlotType = 'auto';
+    slotInput?.click();
+  });
+  document.getElementById('btn-col-batch-blur-upload')?.addEventListener('click', () => {
+    state.collectorUploadSlotType = 'blur_batch';
+    slotInput?.click();
+  });
+  container.querySelectorAll('[data-col-slot-upload]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      state.collectorUploadSlotType = btn.dataset.colSlotUpload;
+      slotInput?.click();
+    });
+  });
+  slotInput?.addEventListener('change', (e) => {
+    const slot = state.collectorUploadSlotType || 'blur_batch';
+    if (e.target.files?.length) {
+      handleFileImports(set, e.target.files, { slotType: slot });
+    }
+    e.target.value = '';
+  });
+
+  // Bokeh inline updates & AI suggestion actions
+  container.querySelectorAll('[data-col-bokeh-str]').forEach((sel) => {
+    sel.addEventListener('change', async () => {
+      const im = state.images.find((x) => x.id === sel.dataset.colBokehStr);
+      if (im) {
+        await applyImageUpdateWithReopen(im, { bokehStrength: sel.value || null });
+        renderSetWorkspace(set.setId);
+      }
+    });
+  });
+  container.querySelectorAll('[data-col-bokeh-src]').forEach((sel) => {
+    sel.addEventListener('change', async () => {
+      const im = state.images.find((x) => x.id === sel.dataset.colBokehSrc);
+      if (im) {
+        await applyImageUpdateWithReopen(im, { bokehSource: sel.value || null });
+        renderSetWorkspace(set.setId);
+      }
+    });
+  });
+  container.querySelectorAll('[data-col-apply-ai]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const im = state.images.find((x) => x.id === btn.dataset.colApplyAi);
+      if (!im?.aiAnalysis) return;
+      const updated = applyAiResultToImageRecord(set, { ...im, userChosenSlotType: null }, im.aiAnalysis, {
+        overwriteManual: true,
+        preserveUserSlotTag: false
+      });
+      await db.updateImage(updated);
+      await refreshData();
+      showToast(`Applied AI tag: ${updated.tf}_${updated.imageType}.`, 'pass');
+      renderSetWorkspace(set.setId);
+    });
+  });
+  container.querySelectorAll('[data-col-keep-mine]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const im = state.images.find((x) => x.id === btn.dataset.colKeepMine);
+      if (!im) return;
+      await db.updateImage({ ...im, aiSuggestionDiffers: false });
+      await refreshData();
+      renderSetWorkspace(set.setId);
+    });
+  });
+
+  // Replace / Remove / Lightbox / Flag actions
+  container.querySelectorAll('[data-open-lightbox]').forEach((el) => {
+    el.addEventListener('click', () => {
+      const im = state.images.find((x) => x.id === el.dataset.openLightbox);
+      if (im) openFullImagePreviewModal(set, im);
+    });
+  });
+  container.querySelectorAll('[data-col-replace-img], [data-col-flag-replace]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const id = btn.dataset.colReplaceImg || btn.dataset.colFlagReplace;
+      container.querySelector(`[data-col-replace-input="${CSS.escape(id)}"]`)?.click();
+    });
+  });
+  container.querySelectorAll('[data-col-replace-input]').forEach((inp) => {
+    inp.addEventListener('change', async (e) => {
+      const file = e.target.files?.[0];
+      const id = inp.dataset.colReplaceInput;
+      e.target.value = '';
+      if (!file) return;
+      const targetImg = state.images.find((x) => x.id === id);
+      if (!targetImg) return;
+      if (targetImg.exif?.format === 'HEIC') {
+        await handleHeicReplacement(set.setId, id, file);
+      } else {
+        await handleRejectedReplacement(set, targetImg, file);
+      }
+    });
+  });
+  container.querySelectorAll('[data-col-remove-img], [data-col-flag-del]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const id = btn.dataset.colRemoveImg || btn.dataset.colFlagDel;
+      const targetImg = state.images.find((x) => x.id === id);
+      if (!targetImg) return;
+      if (btn.dataset.colFlagDel && !confirm(`Permanently delete ${targetImg.originalFileName || id}?`)) return;
+      const restore = setButtonLoading(btn, 'Removing…');
+      try {
+        await permanentlyDeleteImages([targetImg], { syncCloud: true });
+        showToast('Photo removed.', 'info');
+        renderSetWorkspace(set.setId);
+      } finally {
+        restore();
+      }
+    });
+  });
+  container.querySelectorAll('[data-col-flag-qa]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const im = state.images.find((x) => x.id === btn.dataset.colFlagQa);
+      if (!im) return;
+      await db.updateImage({
+        ...im,
+        collectorEscalatedToQa: true,
+        qaStatus: im.qaStatus === 'Needs Reshoot' ? 'Awaiting QA' : (im.qaStatus || 'Awaiting QA'),
+        qcStatus: 'Pending',
+        revision: (Number(im.revision) || 1) + 1
+      });
+      await refreshData();
+      showToast('Sent to QA reviewer for decision.', 'pass');
+      renderSetWorkspace(set.setId);
+    });
+  });
+
+  // Manual edits inside collapsed drawer
+  container.querySelectorAll('[data-col-manual-tf]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const im = state.images.find((x) => x.id === btn.dataset.colManualTf);
+      if (im) {
+        await applyImageUpdateWithReopen(im, { tf: btn.dataset.val });
+        renderSetWorkspace(set.setId);
+      }
+    });
+  });
+  container.querySelectorAll('[data-col-manual-type]').forEach((sel) => {
+    sel.addEventListener('change', async () => {
+      const im = state.images.find((x) => x.id === sel.dataset.colManualType);
+      if (!im) return;
+      const val = sel.value;
+      const patch = { imageType: val, userChosenSlotType: val };
+      if (val !== 'Bokeh') { patch.bokehStrength = null; patch.bokehSource = null; }
+      if (val === 'Sharp') { patch.blurSeverity = 'Not Applicable'; patch.blurExtent = 'Not Applicable'; }
+      if (val === 'Zoom') patch.zoomUsedAtCapture = true;
+      await applyImageUpdateWithReopen(im, patch);
+      renderSetWorkspace(set.setId);
+    });
+  });
+
+  // Step 3 AI check & Submit
+  document.getElementById('btn-col-ai-check-unchecked')?.addEventListener('click', async (e) => {
+    const restore = setButtonLoading(e.currentTarget, 'AI Checking…');
+    try {
+      await runGeminiCheckBatch(
+        uncheckedJpgs.map((it) => ({ set, img: it.image })),
+        { label: set.setId, preserveUserSlotTag: true }
+      );
+      renderSetWorkspace(set.setId);
+    } finally {
+      restore();
+    }
+  });
+  document.getElementById('btn-col-submit-set')?.addEventListener('click', async (e) => {
+    const restore = setButtonLoading(e.currentTarget, 'Uploading Originals…');
+    try {
+      await submitSetForQa(set.setId);
+      renderSetWorkspace(set.setId);
+    } finally {
+      restore();
+    }
+  });
+  document.getElementById('btn-col-next-set')?.addEventListener('click', () => {
+    state.collectorShowQuickNewSet = true;
+    setActiveTab('capture');
+  });
+  document.getElementById('btn-col-finish-session')?.addEventListener('click', openEndSessionModal);
+
+  hydrateMissingRemoteThumbnails(setImages);
+}
+
+/* ============================================================================
+ * ADMIN VIEW 1: ALL SETS LIST
+ * ========================================================================== */
 function renderSetsList() {
   const imgMap = getImagesBySetMap();
   const conMap = getConsentsBySetMap();
@@ -2415,7 +4433,9 @@ function renderSetsList() {
   const filtered = enriched.filter(({ set, imgs, validation }) => {
     if (searchLower) {
       const bucketLabel = BUCKET_MAP[set.collectionBucket]?.label || set.collectionBucket || '';
-      const hay = `${validation.folderName} ${bucketLabel} ${set.notes || ''}`.toLowerCase();
+      const devLabel = set.deviceLabel || getDeviceDisplayLabel(set.deviceId);
+      const subText = `${set.submittedByName || set.createdByName || ''} ${set.submittedByEmail || set.createdByEmail || ''}`;
+      const hay = `${validation.folderName} ${bucketLabel} ${devLabel} ${subText} ${set.notes || ''}`.toLowerCase();
       if (!hay.includes(searchLower)) return false;
     }
     if (state.setFilter === 'ready') return validation.ready && !set.isDraft;
@@ -2432,12 +4452,10 @@ function renderSetsList() {
   const camp = state.meta?.campaign || {};
 
   viewRoot.innerHTML = `
-    ${renderSessionHeroOrActiveBarHtml()}
-
     <div class="card">
       <div class="section-header">
         <div>
-          <h2 class="section-title">Collection Sets (${state.sets.length})</h2>
+          <h2 class="section-title">All Collection Sets (${state.sets.length})</h2>
           <p class="section-subtitle">
             ${readyCount} Ready • ${state.images.filter((i) => !isImageSuperseded(i)).length} active photos
             ${camp.lastMergedAt ? `• Last merged ${esc(camp.lastMergedBatch || '')} (${esc(formatShortDate(camp.lastMergedAt))})` : ''}
@@ -2450,7 +4468,7 @@ function renderSetsList() {
       </div>
 
       <div class="stack-sm">
-        <input id="input-set-search" class="input input-sm" type="search" placeholder="Search Set ID, Bucket, Subject, Lighting, Device, or notes..." value="${esc(state.setSearch)}">
+        <input id="input-set-search" class="input input-sm" type="search" placeholder="Search Set ID, Employee, Email, Bucket, Subject, Lighting, Device, or notes..." value="${esc(state.setSearch)}">
         <div class="filter-row">
           ${[
             ['all', `All (${enriched.length})`],
@@ -2474,10 +4492,10 @@ function renderSetsList() {
         </p>
         <p style="margin: 0 0 16px; font-size: 0.85rem;">
           ${state.sets.length === 0
-            ? 'Tap Start Collection Session above to begin guided collection, or create a standalone Set.'
+            ? 'Create a Set or pull remote collector uploads from Supabase.'
             : 'Clear the search or switch filter pills above.'}
         </p>
-        ${state.sets.length === 0 ? '<button id="btn-empty-start-session" class="btn btn-primary" type="button">Start Collection Session</button>' : ''}
+        ${state.sets.length === 0 ? '<button id="btn-empty-new-set" class="btn btn-primary" type="button">+ Create Set</button>' : ''}
       </div>
     ` : `
       <div class="sets-grid" style="margin-top: 14px;">
@@ -2489,12 +4507,19 @@ function renderSetsList() {
           const offSubjCount = imgs.filter(
             (i) => !isImageSuperseded(i) && !i.isTestFixture && (i.aiAnalysis?.fitsSetSubject === false || i.aiAnalysis?.isUnusableGarbage)
           ).length;
+          const devLabel = set.deviceLabel || getDeviceDisplayLabel(set.deviceId);
+          const subName = set.submittedByName || set.createdByName || imgs.find((i) => i.uploadedByName)?.uploadedByName || '';
+          const subEmail = set.submittedByEmail || set.createdByEmail || imgs.find((i) => i.uploadedByEmail)?.uploadedByEmail || '';
+          const subDisplay = subEmail ? `${subName ? `${subName} (` : ''}${subEmail}${subName ? ')' : ''}` : (subName || 'Unassigned');
           return `
             <article class="set-card" tabindex="0" data-open-set="${esc(set.setId)}">
               <div class="set-card-top">
                 <div>
                   <div class="set-folder-title">${esc(validation.folderName)}</div>
                   ${bucket ? `<div style="font-size:0.75rem; color:var(--ink-muted); margin-top:2px;">Bucket: <strong>${esc(bucket.label)}</strong></div>` : ''}
+                  <div style="font-size:0.74rem; color:var(--ink-secondary); margin-top:2px;">
+                    Submitted by <strong>${esc(subDisplay)}</strong> • <span class="mono">${esc(devLabel)}</span>
+                  </div>
                 </div>
                 <span class="badge ${set.isDraft ? 'badge-info' : (validation.ready ? 'badge-pass' : 'badge-warn')}">
                   ${set.isDraft ? 'Draft' : (validation.ready ? 'Ready' : 'Needs Review')}
@@ -2534,29 +4559,8 @@ function renderSetsList() {
     `}
   `;
 
-  document.getElementById('btn-hero-start-session')?.addEventListener('click', openStartSessionModal);
-  document.getElementById('btn-empty-start-session')?.addEventListener('click', openStartSessionModal);
-  document.getElementById('btn-hero-guide')?.addEventListener('click', () => openShootingGuideModal());
-  document.getElementById('btn-active-guide')?.addEventListener('click', () => {
-    const act = state.meta?.activeSession;
-    openShootingGuideModal({
-      bucketCode: act?.collectionBucket || 'FoodDaily',
-      lightingCode: act?.lightingCategory || 'Daylight'
-    });
-  });
-  document.getElementById('btn-active-new-set')?.addEventListener('click', () => {
-    const act = state.meta?.activeSession;
-    if (act) {
-      state.newSetDraft.collectionBucket = act.collectionBucket;
-      state.newSetDraft.subjectCategory = act.subjectCategory;
-      state.newSetDraft.lightingCategory = act.lightingCategory;
-      state.newSetDraft.deviceId = act.deviceId;
-    }
-    setActiveTab('new-set');
-  });
-  document.getElementById('btn-active-end-session')?.addEventListener('click', openEndSessionModal);
-
-  document.getElementById('btn-quick-new-set')?.addEventListener('click', () => setActiveTab('new-set'));
+  document.getElementById('btn-quick-new-set')?.addEventListener('click', openAdminNewSetModal);
+  document.getElementById('btn-empty-new-set')?.addEventListener('click', openAdminNewSetModal);
   document.getElementById('btn-jump-conflicts')?.addEventListener('click', () => {
     state.exportSubTab = 'coordinator';
     setActiveTab('devices-export');
@@ -2599,9 +4603,57 @@ function renderSetsList() {
 }
 
 /* ============================================================================
- * VIEW 1B: ONE-SCREEN SET REVIEW WORKSPACE
+ * VIEW 1B: SET WORKSPACE ROUTER & ADMIN ONE-SCREEN QA INSPECTOR
  * ========================================================================== */
-async function renderSetWorkspace(setId) {
+function renderSetWorkspace(setId) {
+  state.renderSeq = (state.renderSeq || 0) + 1;
+  if (getRole() === 'collector') {
+    if (state.tab === 'capture' && state.meta?.activeSession) {
+      return renderCollectorCaptureView();
+    }
+    return renderCollectorSetWorkspace(setId);
+  }
+  return renderAdminSetWorkspace(setId);
+}
+
+async function hydrateSplitLoupeImages(setId, leftItem, rightItem, seq) {
+  if (!leftItem || !rightItem) return;
+  const rawMap = await db.getRawFilesMap([leftItem.imageId, rightItem.imageId]);
+  const resolveSrc = async (it) => {
+    let buf = rawMap.get(it.imageId);
+    if (!buf) buf = await ensureLocalOriginalBuffer(it.image);
+    if (buf && (it.image?.exif?.format === 'JPEG' || !it.image?.exif?.format)) {
+      const u = URL.createObjectURL(new Blob([buf], { type: 'image/jpeg' }));
+      state.reviewPane.objectUrls.push(u);
+      return u;
+    }
+    return state.thumbnails.get(it.imageId) || '';
+  };
+
+  const [leftSrc, rightSrc] = await Promise.all([
+    resolveSrc(leftItem),
+    leftItem.imageId === rightItem.imageId ? Promise.resolve(null) : resolveSrc(rightItem)
+  ]);
+
+  if (state.renderSeq !== seq || state.activeSetId !== setId) return;
+  const zoom = state.reviewPane.zoom || 1;
+  const leftVp = document.getElementById('rev-left-viewport');
+  const rightVp = document.getElementById('rev-right-viewport');
+  if (leftVp) {
+    leftVp.innerHTML = leftSrc
+      ? `<img src="${leftSrc}" alt="Reference" style="transform: scale(${zoom});">`
+      : '<div class="thumb-placeholder">No Preview</div>';
+  }
+  const actualRight = rightSrc === null ? leftSrc : rightSrc;
+  if (rightVp) {
+    rightVp.innerHTML = actualRight
+      ? `<img src="${actualRight}" alt="Candidate" style="transform: scale(${zoom});">`
+      : '<div class="thumb-placeholder">No Preview</div>';
+  }
+}
+
+function renderAdminSetWorkspace(setId) {
+  const mySeq = state.renderSeq;
   const set = state.sets.find((s) => s.setId === setId);
   if (!set) {
     state.activeSetId = null;
@@ -2629,7 +4681,6 @@ async function renderSetWorkspace(setId) {
     return true;
   });
 
-  // Prepare integrated side-by-side split pane data
   const sharpChoices = activeItems.filter((i) => i.imageType === 'Sharp' && i.deliveryJpeg);
   const leftItem =
     activeItems.find((i) => i.imageId === state.reviewPane.leftId) ||
@@ -2643,28 +4694,9 @@ async function renderSetWorkspace(setId) {
   if (leftItem) state.reviewPane.leftId = leftItem.imageId;
   if (rightItem) state.reviewPane.rightId = rightItem.imageId;
 
-  let leftSrc = '';
-  let rightSrc = '';
-  if (state.reviewPane.expanded && leftItem && rightItem) {
-    const rawMap = await db.getRawFilesMap([leftItem.imageId, rightItem.imageId]);
-    const getUrl = async (it) => {
-      let buf = rawMap.get(it.imageId);
-      if (!buf) {
-        buf = await ensureLocalOriginalBuffer(it.image);
-      }
-      if (buf && (it.image?.exif?.format === 'JPEG' || !it.image?.exif?.format)) {
-        const u = URL.createObjectURL(new Blob([buf], { type: 'image/jpeg' }));
-        state.reviewPane.objectUrls.push(u);
-        return u;
-      }
-      return state.thumbnails.get(it.imageId) || '';
-    };
-    leftSrc = await getUrl(leftItem);
-    rightSrc = leftItem.imageId === rightItem.imageId ? leftSrc : await getUrl(rightItem);
-  }
-
-  // Re-verify activeSetId hasn't changed during await
-  if (state.activeSetId !== setId) return;
+  // Render immediately using cached thumbnails while full-res Loupe blobs load asynchronously
+  const leftCached = leftItem ? (state.thumbnails.get(leftItem.imageId) || '') : '';
+  const rightCached = rightItem ? (state.thumbnails.get(rightItem.imageId) || '') : '';
 
   const isSubmitting = state.submittingSetId === set.setId;
   const subStatus = workflow.submissionStatus;
@@ -2686,6 +4718,11 @@ async function renderSetWorkspace(setId) {
     activeItems.find((it) => it.imageType === 'Sharp' && it.deliveryJpeg) ||
     null;
 
+  const uncheckedJpgCandidates = activeItems.filter(
+    (it) => (it.deliveryJpeg || it.image?.storagePath) && !it.image?.aiAnalysis
+  );
+  const allAiCandidates = activeItems.filter((it) => it.deliveryJpeg || it.image?.storagePath);
+
   viewRoot.innerHTML = `
     <div class="card">
       <div class="row-between">
@@ -2693,7 +4730,13 @@ async function renderSetWorkspace(setId) {
         <div class="row-gap">
           ${set.isDraft ? `<button id="btn-promote-draft" class="btn btn-pass btn-sm" type="button">Assign Official Set ID</button>` : ''}
           <button id="btn-auto-curate-set" class="btn btn-pass btn-sm" type="button" ${state.aiBusy ? 'disabled' : ''}>${state.aiBusy ? 'AI Working…' : 'Auto-Curate & Name Set'}</button>
-          <button id="btn-ai-check-set" class="btn btn-primary btn-sm" type="button" ${state.aiBusy ? 'disabled' : ''}>${state.aiBusy ? 'AI Checking…' : 'AI Auto-Check Set'}</button>
+          <button id="btn-ai-check-set" class="btn btn-primary btn-sm" type="button" ${state.aiBusy || allAiCandidates.length === 0 ? 'disabled' : ''}>
+            ${state.aiBusy
+              ? 'AI Checking…'
+              : (uncheckedJpgCandidates.length > 0
+                  ? `AI Check Unchecked (${uncheckedJpgCandidates.length})`
+                  : `Re-check All (${allAiCandidates.length})`)}
+          </button>
           <button id="btn-set-guide" class="btn btn-secondary btn-sm" type="button">Photo Guide</button>
           <button id="btn-edit-set" class="btn btn-secondary btn-sm" type="button">Edit Set</button>
           <button id="btn-open-consent" class="btn ${validation.consentRequired && !validation.hasConsent ? 'btn-warn' : 'btn-secondary'} btn-sm" type="button">
@@ -2755,15 +4798,6 @@ async function renderSetWorkspace(setId) {
         </div>
       </div>
 
-      ${!workflow.hasMinimumCount ? `
-        <div style="margin-top: 12px; padding: 11px 12px; border-radius: 11px; background: var(--accent-soft); border: 1px solid #BFDBFE; font-size: 0.8rem; color: #1E3A8A;">
-          <strong>Steps 2–3 Camera Capture Checklist:</strong><br>
-          1) <strong>Step 2 (Sharp Reference):</strong> Shoot 1 crisp clear photo with native Camera (${workflow.hasSharpReference ? '✓ Verified' : 'Needed'}).<br>
-          2) <strong>Step 3 (Blur Variations):</strong> Shoot natural blur variations on the same subject/scene (aim 8 total, min 5; currently ${counts.eligibleCount}).
-          ${validation.consentRequired && !validation.hasConsent ? '<br>3) <strong>Consent Required:</strong> People or pets appear — tap <strong>Consent</strong> above before submitting.' : ''}
-        </div>
-      ` : ''}
-
       <div class="checklist" style="margin-top: 12px;">
         ${validation.checks.map((chk) => `
           <div class="check-item ${chk.pass ? 'is-pass' : 'is-fail'}">
@@ -2779,9 +4813,9 @@ async function renderSetWorkspace(setId) {
 
     <div class="card" style="margin-top: 14px;">
       <div id="import-dropzone" class="import-box">
-        <div style="font-weight: 700; font-size: 0.94rem;">Step 4: Import Raw Photos &amp; Run Automated Checks</div>
+        <div style="font-weight: 700; font-size: 0.94rem;">Import Raw Photos &amp; Run Automated Checks</div>
         <div style="font-size: 0.79rem; color: var(--ink-muted); margin-top: 3px;">
-          Checks file format, EXIF, duplicates, count &amp; sharp reference; AI suggests client subject, ImageType, Bokeh Weak/Strong &amp; T/F. Tap <strong>Options → Format: Current / All Photos Data</strong> on iOS.
+          Checks file format, EXIF, duplicates, count &amp; sharp reference.
         </div>
         <div class="import-btn-row">
           <button id="btn-import-photos" class="btn btn-primary" type="button">Import from Photos</button>
@@ -2793,11 +4827,11 @@ async function renderSetWorkspace(setId) {
     </div>
 
     ${workflow.flaggedItems.length > 0 ? `
-      <section class="card flagged-panel" aria-label="Step 5 Flagged Photos">
+      <section class="card flagged-panel" aria-label="Flagged Photos">
         <div class="section-header" style="margin-bottom: 8px;">
           <div>
-            <h3 class="section-title">Step 5: Fix Flagged Photos (${workflow.flaggedItems.length})</h3>
-            <p class="section-subtitle">Intentionally blurred photos can pass. AI uncertainty goes to a QA reviewer and does not automatically trigger a reshoot.</p>
+            <h3 class="section-title">Flagged Photos (${workflow.flaggedItems.length})</h3>
+            <p class="section-subtitle">Intentionally blurred photos can pass. AI uncertainty goes to human QA.</p>
           </div>
           <span class="badge ${workflow.blockingFlags.length > 0 ? 'badge-danger' : 'badge-ai'}">
             ${workflow.blockingFlags.length > 0 ? `${workflow.blockingFlags.length} Blocker(s)` : 'Ready for QA Escalation'}
@@ -2813,7 +4847,7 @@ async function renderSetWorkspace(setId) {
               <div class="flagged-item-card ${f.blocksSubmission ? 'is-blocker' : ''}">
                 <div class="qa-queue-row-main">
                   <div class="qa-queue-thumb" data-cloud-thumb-slot="${esc(img.id)}" data-open-lightbox="${esc(img.id)}" style="cursor:pointer;">
-                    ${thumb ? `<img class="qa-queue-thumb" src="${thumb}" alt="${esc(it.fileName)}">` : esc(img.exif?.format || 'JPG')}
+                    ${thumb ? `<img class="qa-queue-thumb" src="${thumb}" alt="${esc(it.fileName)}">` : thumbPlaceholderHtml(img)}
                   </div>
                   <div style="min-width:0;">
                     <div class="mono" style="font-weight:700; font-size:0.84rem; word-break:break-all;">${esc(it.fileName || img.originalFileName)}</div>
@@ -2840,10 +4874,10 @@ async function renderSetWorkspace(setId) {
     ` : ''}
 
     ${activeItems.length > 0 ? `
-      <section class="card submit-preview-card" aria-label="Step 6 Confirm and Submit Set">
+      <section class="card submit-preview-card" aria-label="Confirm and Submit Set">
         <div class="section-header" style="margin-bottom: 8px;">
           <div>
-            <h3 class="section-title">Step 6: Confirm &amp; Submit Set (${esc(validation.folderName)})</h3>
+            <h3 class="section-title">Set Submission Summary (${esc(validation.folderName)})</h3>
             <p class="section-subtitle">
               Sharp ref: <strong>${sharpRefItem ? esc(sharpRefItem.fileName) : 'Missing'}</strong>
               • Consent: <strong>${validation.consentRequired ? (validation.hasConsent ? `Signed (${setConsents.length})` : 'Required') : 'Not Required'}</strong>
@@ -2867,7 +4901,11 @@ async function renderSetWorkspace(setId) {
             return `
               <div class="submit-thumb-tile ${isSharp || isAutoSharpRef ? 'is-sharp' : ''}">
                 <div class="submit-thumb-media" data-cloud-thumb-slot="${esc(it.imageId)}" data-open-lightbox="${esc(it.imageId)}" title="Click to preview full resolution">
-                  ${thumb ? `<img src="${thumb}" alt="${esc(it.fileName)}">` : `<span>${esc(it.image?.exif?.format || 'JPG')}</span>`}
+                  ${thumb ? `<img src="${thumb}" alt="${esc(it.fileName)}">` : thumbPlaceholderHtml(it.image)}
+                  <div class="photo-ai-overlay" data-ai-card-overlay="${esc(it.imageId)}" hidden>
+                    <span class="spinner spinner-sm" aria-hidden="true"></span>
+                    <span>AI Checking…</span>
+                  </div>
                 </div>
                 <div class="mono" style="font-size:0.71rem; font-weight:700; word-break:break-all;">${esc(it.fileName)}</div>
                 <div class="row-gap" style="gap:4px;">
@@ -2883,7 +4921,7 @@ async function renderSetWorkspace(setId) {
       </section>
     ` : ''}
 
-    ${activeItems.length > 0 ? renderIntegratedReviewPaneHtml(set, activeItems, sharpChoices, leftItem, rightItem, leftSrc, rightSrc, setConsents) : ''}
+    ${activeItems.length > 0 ? renderIntegratedReviewPaneHtml(set, activeItems, sharpChoices, leftItem, rightItem, leftCached, rightCached, setConsents) : ''}
 
     <div class="card" style="margin-top: 14px;">
       <div class="section-header">
@@ -2933,6 +4971,9 @@ async function renderSetWorkspace(setId) {
 
   wireSetWorkspaceEvents(set, validation, activeItems, rightItem);
   hydrateMissingRemoteThumbnails(setImages);
+  if (state.reviewPane.expanded && leftItem && rightItem) {
+    hydrateSplitLoupeImages(set.setId, leftItem, rightItem, mySeq);
+  }
 }
 
 function renderIntegratedReviewPaneHtml(set, activeItems, sharpChoices, leftItem, rightItem, leftSrc, rightSrc, setConsents) {
@@ -2982,7 +5023,11 @@ function renderIntegratedReviewPaneHtml(set, activeItems, sharpChoices, leftItem
             </select>
           </div>
           <div id="rev-left-viewport" class="compare-viewport">
-            ${leftSrc ? `<img src="${leftSrc}" alt="Reference" style="transform: scale(${zoom});">` : '<div class="thumb-placeholder">No Preview</div>'}
+            ${leftSrc
+              ? `<img src="${leftSrc}" alt="Reference" style="transform: scale(${zoom});">`
+              : ((state.thumbnails.has(leftItem.imageId) || leftItem.deliveryJpeg || leftItem.image?.storagePath || leftItem.image?.thumbnailPath)
+                ? '<div class="loupe-loading-state"><span class="spinner" aria-hidden="true"></span><span>Loading preview…</span></div>'
+                : '<div class="thumb-placeholder">No Preview</div>')}
           </div>
           <div style="font-family:var(--font-mono); font-size:0.74rem; color:#CBD5E1;">
             ${esc(leftItem.image.exif?.aperture || 'Missing')} • ${esc(leftItem.image.exif?.exposureTime || 'Missing')} • ISO ${esc(leftItem.image.exif?.iso || 'Missing')} • ${esc(leftItem.image.exif?.focalLength || 'Missing')}
@@ -2997,7 +5042,11 @@ function renderIntegratedReviewPaneHtml(set, activeItems, sharpChoices, leftItem
             </span>
           </div>
           <div id="rev-right-viewport" class="compare-viewport">
-            ${rightSrc ? `<img src="${rightSrc}" alt="Candidate" style="transform: scale(${zoom});">` : '<div class="thumb-placeholder">No Preview</div>'}
+            ${rightSrc
+              ? `<img src="${rightSrc}" alt="Candidate" style="transform: scale(${zoom});">`
+              : ((state.thumbnails.has(rightItem.imageId) || rightItem.deliveryJpeg || rightItem.image?.storagePath || rightItem.image?.thumbnailPath)
+                ? '<div class="loupe-loading-state"><span class="spinner" aria-hidden="true"></span><span>Loading preview…</span></div>'
+                : '<div class="thumb-placeholder">No Preview</div>')}
           </div>
           <div style="font-family:var(--font-mono); font-size:0.74rem; color:#CBD5E1;">
             ${esc(img.exif?.aperture || 'Missing')} • ${esc(img.exif?.exposureTime || 'Missing')} • ISO ${esc(img.exif?.iso || 'Missing')} • ${esc(img.exif?.focalLength || 'Missing')}
@@ -3141,7 +5190,7 @@ function renderIntegratedReviewPaneHtml(set, activeItems, sharpChoices, leftItem
           </div>
 
           <div class="row-gap">
-            <button id="btn-rev-ai-check" class="btn btn-primary btn-sm" type="button">${state.aiBusy ? 'AI Checking…' : 'AI Check'}</button>
+            <button id="btn-rev-ai-check" class="btn btn-primary btn-sm" type="button" ${state.aiBusy ? 'disabled' : ''}>${state.aiBusy ? '<span class="spinner spinner-sm spinner-ai" aria-hidden="true"></span><span>AI Checking…</span>' : 'AI Check'}</button>
             <button id="btn-rev-reshoot" class="btn btn-danger btn-sm" type="button">Request Reshoot</button>
             <button id="btn-rev-replace" class="btn btn-secondary btn-sm" type="button">Upload Replacement</button>
             <input id="input-rev-replace" type="file" accept="image/jpeg,.jpg,.jpeg" class="sr-only">
@@ -3222,8 +5271,12 @@ function renderPhotoCardHtml(set, item, allActive, setConsents) {
         <div class="photo-thumb-wrap" data-cloud-thumb-slot="${esc(img.id)}" data-open-lightbox="${esc(img.id)}" title="Tap to inspect full resolution">
           ${thumb
             ? `<img src="${thumb}" alt="${esc(item.fileName)}">`
-            : `<div class="thumb-placeholder">${esc(exif.format || 'IMAGE')}<br><span style="font-weight:400;">${resolvedRemotePath ? 'Loading Cloud Preview…' : 'Tap to Preview'}</span></div>`
+            : thumbPlaceholderHtml(img)
           }
+          <div class="photo-ai-overlay" data-ai-card-overlay="${esc(img.id)}" ${isImageAiLoading(img.id) ? '' : 'hidden'}>
+            <span class="spinner spinner-sm spinner-ai" aria-hidden="true"></span>
+            <span>AI Checking…</span>
+          </div>
         </div>
         <input type="file" accept="image/jpeg,.jpg,.jpeg" class="sr-only" data-replace-file-input="${esc(img.id)}">
 
@@ -3383,7 +5436,7 @@ function renderPhotoCardHtml(set, item, allActive, setConsents) {
               <button class="btn btn-secondary btn-sm" type="button" data-move-up="${esc(img.id)}" ${fullIndex <= 0 ? 'disabled' : ''}>↑</button>
               <button class="btn btn-secondary btn-sm" type="button" data-move-down="${esc(img.id)}" ${fullIndex >= allActive.length - 1 ? 'disabled' : ''}>↓</button>
               <button class="btn btn-primary btn-sm" type="button" data-inspect-in-pane="${esc(img.id)}">Inspect in Split View</button>
-              <button class="btn btn-secondary btn-sm" type="button" data-ai-check="${esc(img.id)}">${state.aiBusy ? 'AI…' : 'AI Check'}</button>
+              <button class="btn btn-secondary btn-sm" type="button" data-ai-check="${esc(img.id)}" ${state.aiBusy ? 'disabled' : ''}>${isImageAiLoading(img.id) ? '<span class="spinner spinner-sm spinner-ai" aria-hidden="true"></span><span>Checking…</span>' : (state.aiBusy ? 'AI…' : 'AI Check')}</button>
             </div>
             <button class="btn btn-danger btn-sm" type="button" data-delete-image="${esc(img.id)}">Remove</button>
           </div>
@@ -3408,7 +5461,9 @@ function wireSetWorkspaceEvents(set, _validation, activeItems, rightItem) {
     render();
   });
 
-  document.getElementById('btn-promote-draft')?.addEventListener('click', async () => {
+  const promoteBtn = document.getElementById('btn-promote-draft');
+  promoteBtn?.addEventListener('click', async () => {
+    const done = setButtonLoading(promoteBtn, 'Assigning ID…');
     try {
       const promoted = await db.promoteDraftSet(set.setId);
       await refreshData();
@@ -3417,6 +5472,7 @@ function wireSetWorkspaceEvents(set, _validation, activeItems, rightItem) {
       showToast(`Assigned official ID ${promoted.setId}.`, 'pass');
       render();
     } catch (err) {
+      done();
       showToast(err.message, 'danger');
     }
   });
@@ -3433,28 +5489,47 @@ function wireSetWorkspaceEvents(set, _validation, activeItems, rightItem) {
     await openBatchCurateModal(set.setId, { autoAnalyze: true });
   });
 
-  document.getElementById('btn-ai-check-set')?.addEventListener('click', async () => {
-    const candidates = activeItems
-      .filter((it) => it.deliveryJpeg || it.image?.storagePath)
-      .map((it) => ({ set, img: it.image }));
-    if (candidates.length === 0) {
+  const aiSetBtn = document.getElementById('btn-ai-check-set');
+  aiSetBtn?.addEventListener('click', async () => {
+    const jpgItems = activeItems.filter((it) => it.deliveryJpeg || it.image?.storagePath);
+    if (jpgItems.length === 0) {
       showToast('No delivery .JPG images in this Set to analyze.', 'warn');
       return;
     }
-    await runGeminiCheckBatch(candidates, { label: set.setId });
+    const unchecked = jpgItems.filter((it) => !it.image?.aiAnalysis);
+    let targetItems = unchecked;
+    if (targetItems.length === 0) {
+      if (!confirm(`All ${jpgItems.length} photo(s) in this Set already have AI results. Re-run Gemini Vision on all ${jpgItems.length} photos?`)) {
+        return;
+      }
+      targetItems = jpgItems;
+    }
+    const done = setButtonLoading(aiSetBtn, 'AI Checking…');
+    try {
+      await runGeminiCheckBatch(targetItems.map((it) => ({ set, img: it.image })), { label: set.setId });
+    } finally {
+      done();
+    }
     renderSetWorkspace(set.setId);
   });
 
   document.getElementById('btn-edit-set')?.addEventListener('click', () => openEditSetModal(set));
   document.getElementById('btn-open-consent')?.addEventListener('click', () => openConsentModal(set));
 
-  document.getElementById('btn-delete-set')?.addEventListener('click', async () => {
+  const deleteSetBtn = document.getElementById('btn-delete-set');
+  deleteSetBtn?.addEventListener('click', async () => {
     if (!confirm(`Delete ${set.setId}? ${set.setId} will remain permanently retired and never reused.`)) return;
-    await db.deleteSet(set.setId);
-    await refreshData();
-    state.activeSetId = null;
-    showToast(`Deleted & retired ${set.setId}.`, 'warn');
-    render();
+    const done = setButtonLoading(deleteSetBtn, 'Deleting…');
+    try {
+      await db.deleteSet(set.setId);
+      await refreshData();
+      state.activeSetId = null;
+      showToast(`Deleted & retired ${set.setId}.`, 'warn');
+      render();
+    } catch (err) {
+      done();
+      showToast(err.message, 'danger');
+    }
   });
 
   const photoInput = document.getElementById('input-import-photos');
@@ -3672,8 +5747,14 @@ function wireSetWorkspaceEvents(set, _validation, activeItems, rightItem) {
       renderSetWorkspace(set.setId);
     });
 
-    document.getElementById('btn-rev-ai-check')?.addEventListener('click', async () => {
-      await runGeminiCheckOnImage(set, rImg);
+    const revAiBtn = document.getElementById('btn-rev-ai-check');
+    revAiBtn?.addEventListener('click', async () => {
+      const done = setButtonLoading(revAiBtn, 'AI Checking…');
+      try {
+        await runGeminiCheckOnImage(set, rImg, { insideBatch: false });
+      } finally {
+        done();
+      }
       renderSetWorkspace(set.setId);
     });
 
@@ -3732,7 +5813,12 @@ function wireSetWorkspaceEvents(set, _validation, activeItems, rightItem) {
     btn.addEventListener('click', async () => {
       const img = getImg(btn.dataset.aiCheck);
       if (!img) return;
-      await runGeminiCheckOnImage(set, img);
+      const done = setButtonLoading(btn, 'Checking…');
+      try {
+        await runGeminiCheckOnImage(set, img, { insideBatch: false });
+      } finally {
+        done();
+      }
       renderSetWorkspace(set.setId);
     });
   });
@@ -3847,19 +5933,25 @@ function wireSetWorkspaceEvents(set, _validation, activeItems, rightItem) {
 
   viewRoot.querySelectorAll('[data-delete-image]').forEach((btn) => {
     btn.addEventListener('click', async () => {
-      const targetImg = getImg(btn.dataset.deleteImage);
-      if (targetImg) {
-        const res = await permanentlyDeleteImages([targetImg], { syncCloud: true });
-        showToast(
-          `Photo permanently removed & remaining files re-sequenced${res.cloudDeleted > 0 ? ' (deleted from cloud)' : ''}.`,
-          'info'
-        );
-      } else {
-        await db.deleteImage(btn.dataset.deleteImage);
-        await refreshData();
-        showToast('Photo removed & remaining files re-sequenced.', 'info');
+      const done = setButtonLoading(btn, 'Removing…');
+      try {
+        const targetImg = getImg(btn.dataset.deleteImage);
+        if (targetImg) {
+          const res = await permanentlyDeleteImages([targetImg], { syncCloud: true });
+          showToast(
+            `Photo permanently removed & remaining files re-sequenced${res.cloudDeleted > 0 ? ' (deleted from cloud)' : ''}.`,
+            'info'
+          );
+        } else {
+          await db.deleteImage(btn.dataset.deleteImage);
+          await refreshData();
+          showToast('Photo removed & remaining files re-sequenced.', 'info');
+        }
+        renderSetWorkspace(set.setId);
+      } catch (err) {
+        done();
+        showToast(err.message, 'danger');
       }
-      renderSetWorkspace(set.setId);
     });
   });
 
@@ -3958,27 +6050,39 @@ function wireSetWorkspaceEvents(set, _validation, activeItems, rightItem) {
       if (!confirm(`Permanently delete ${img.originalFileName || img.id} from this device and Supabase cloud storage? This cannot be undone.`)) {
         return;
       }
-      const res = await permanentlyDeleteImages([img], { syncCloud: true });
-      showToast(
-        `Photo permanently deleted${res.cloudDeleted > 0 ? ' from device & cloud storage' : ' from Set'}.`,
-        'warn',
-        4000
-      );
-      renderSetWorkspace(set.setId);
+      const done = setButtonLoading(btn, 'Deleting…');
+      try {
+        const res = await permanentlyDeleteImages([img], { syncCloud: true });
+        showToast(
+          `Photo permanently deleted${res.cloudDeleted > 0 ? ' from device & cloud storage' : ' from Set'}.`,
+          'warn',
+          4000
+        );
+        renderSetWorkspace(set.setId);
+      } catch (err) {
+        done();
+        showToast(err.message, 'danger');
+      }
     });
   });
 
   document.getElementById('btn-step-open-consent')?.addEventListener('click', () => openConsentModal(set));
 
-  const handleConfirmUpload = async () => {
-    await submitSetForQa(set.setId);
-    renderSetWorkspace(set.setId);
+  const handleConfirmUpload = async (e) => {
+    const btn = e?.currentTarget;
+    const done = setButtonLoading(btn, 'Uploading…');
+    try {
+      await submitSetForQa(set.setId);
+      renderSetWorkspace(set.setId);
+    } finally {
+      done();
+    }
   };
   document.getElementById('btn-confirm-upload-set')?.addEventListener('click', handleConfirmUpload);
   document.getElementById('btn-retry-set-upload')?.addEventListener('click', handleConfirmUpload);
 }
 
-async function handleFileImports(set, fileList) {
+async function handleFileImports(set, fileList, { slotType = 'auto', autoCheckOverride = null } = {}) {
   const files = Array.from(fileList);
   if (files.length === 0) return;
 
@@ -3996,77 +6100,121 @@ async function handleFileImports(set, fileList) {
   let exifWarnCount = 0;
   let similarityWarnCount = 0;
   const newlyImportedJpgIds = [];
+  let pinnedSharpId = null;
 
-  for (const file of files) {
-    try {
-      const rawBuffer = await file.arrayBuffer();
-      const rawBytes = new Uint8Array(rawBuffer);
-      const exif = parseImageBinary(rawBytes, file.name);
-      const sha256 = sha256Hex(rawBytes);
+  startGlobalLoading({
+    kind: 'import',
+    title: slotType === 'Sharp' ? 'Importing Sharp Reference' : 'Importing Photos',
+    current: 0,
+    total: files.length,
+    detail: 'Reading original files…'
+  });
 
-      let thumbUrl = null;
-      if (exif.format === 'JPEG' || exif.format === 'PNG' || exif.format === 'WebP') {
-        thumbUrl = await createUiThumbnail(rawBuffer, file.type || 'image/jpeg');
-      } else if (exif.format === 'HEIC') {
-        thumbUrl = await createUiThumbnail(rawBuffer, 'image/heic');
-      }
+  try {
+    for (let idx = 0; idx < files.length; idx++) {
+      const file = files[idx];
+      updateGlobalLoading({
+        current: idx,
+        total: files.length,
+        detail: file.name
+      });
+      try {
+        const rawBuffer = await file.arrayBuffer();
+        const rawBytes = new Uint8Array(rawBuffer);
+        const exif = parseImageBinary(rawBytes, file.name);
+        const sha256 = sha256Hex(rawBytes);
 
-      const fp = thumbUrl ? await computeThumbnailFingerprint(thumbUrl) : null;
-      let similarityWarning = null;
-      if (fp && prevFingerprint) {
-        const sim = computeSimilarityScore(prevFingerprint, fp);
-        if (sim >= 0.92) {
-          similarityWarning = `Consecutive shot looks ${(sim * 100).toFixed(0)}% similar to previous photo — vary scene, pose, distance, or framing.`;
-          similarityWarnCount++;
+        let thumbUrl = null;
+        if (exif.format === 'JPEG' || exif.format === 'PNG' || exif.format === 'WebP') {
+          thumbUrl = await createUiThumbnail(rawBuffer, file.type || 'image/jpeg');
+        } else if (exif.format === 'HEIC') {
+          thumbUrl = await createUiThumbnail(rawBuffer, 'image/heic');
         }
+
+        const fp = thumbUrl ? await computeThumbnailFingerprint(thumbUrl) : null;
+        let similarityWarning = null;
+        if (fp && prevFingerprint) {
+          const sim = computeSimilarityScore(prevFingerprint, fp);
+          if (sim >= 0.92) {
+            similarityWarning = `Consecutive shot looks ${(sim * 100).toFixed(0)}% similar to previous photo — vary scene, pose, distance, or framing.`;
+            similarityWarnCount++;
+          }
+        }
+        if (fp) prevFingerprint = fp;
+
+        nextSort++;
+        const tagDefaults = buildImportTagDefaults({
+          slotType,
+          existingHasSharp: hasSharpAlready,
+          isJpeg: exif.format === 'JPEG'
+        });
+        if (tagDefaults.imageType === 'Sharp') hasSharpAlready = true;
+
+        const ident = getSignedInIdentity();
+        const capDevId = set.deviceId || state.newSetDraft.deviceId || 'D01';
+        const imageRecord = {
+          id: generateUid('img'),
+          setId: set.setId,
+          originalFileName: file.name,
+          byteLength: rawBytes.length,
+          sha256,
+          sortOrder: nextSort,
+          importedAt: new Date().toISOString(),
+          uploadedByEmail: ident.email || null,
+          uploadedByName: ident.name || 'Collector-1',
+          captureDeviceId: capDevId,
+          captureDeviceLabel: getDeviceDisplayLabel(capDevId),
+          tf: tagDefaults.tf,
+          imageType: tagDefaults.imageType,
+          bokehStrength: tagDefaults.bokehStrength,
+          bokehSource: tagDefaults.bokehSource,
+          blurSeverity: tagDefaults.blurSeverity,
+          blurExtent: tagDefaults.blurExtent,
+          zoomUsedAtCapture: tagDefaults.zoomUsedAtCapture,
+          userChosenSlotType: tagDefaults.userChosenSlotType || null,
+          isAutoSelectedSharpRef: Boolean(tagDefaults.pinAsPrimaryRef && exif.format === 'JPEG'),
+          overrideBucket: null,
+          overrideSubject: null,
+          overrideLighting: null,
+          overrideDeviceId: null,
+          borderline: false,
+          qaStatus: 'Awaiting QA',
+          qcStatus: 'Pending',
+          qcNotes: '',
+          hasIdentifiablePeople: set.subjectCategory === 'People' || set.subjectCategory === 'PeopleGroup',
+          identifiablePeopleCount: set.subjectCategory === 'PeopleGroup' ? 2 : (set.subjectCategory === 'People' ? 1 : 0),
+          hasIdentifiablePets: false,
+          hasPreservedHeic: false,
+          thumbFingerprint: fp,
+          similarityWarning,
+          revision: 1,
+          exif
+        };
+
+        await db.addImageWithBinary({ imageRecord, rawBuffer, thumbnailDataUrl: thumbUrl });
+        importedCount++;
+        if (exif.format === 'JPEG') {
+          newlyImportedJpgIds.push(imageRecord.id);
+          if (tagDefaults.pinAsPrimaryRef) pinnedSharpId = imageRecord.id;
+        }
+        if (exif.status === 'HEIC') heicCount++;
+        else if (exif.status !== 'OK') exifWarnCount++;
+      } catch (err) {
+        showToast(`Import failed on ${file.name}: ${err.message}. Incomplete Set will not be marked Ready.`, 'danger', 5000);
       }
-      if (fp) prevFingerprint = fp;
-
-      nextSort++;
-      const assignSharp = !hasSharpAlready && exif.format === 'JPEG';
-      if (assignSharp) hasSharpAlready = true;
-
-      const imageRecord = {
-        id: generateUid('img'),
-        setId: set.setId,
-        originalFileName: file.name,
-        byteLength: rawBytes.length,
-        sha256,
-        sortOrder: nextSort,
-        importedAt: new Date().toISOString(),
-        tf: assignSharp ? 'T' : 'F',
-        imageType: assignSharp ? 'Sharp' : 'Defocus',
-        bokehStrength: null,
-        bokehSource: null,
-        blurSeverity: assignSharp ? 'Not Applicable' : 'Moderate',
-        blurExtent: assignSharp ? 'Not Applicable' : 'Global',
-        zoomUsedAtCapture: false,
-        overrideBucket: null,
-        overrideSubject: null,
-        overrideLighting: null,
-        overrideDeviceId: null,
-        borderline: false,
-        qaStatus: 'Awaiting QA',
-        qcStatus: 'Pending',
-        qcNotes: '',
-        hasIdentifiablePeople: set.subjectCategory === 'People' || set.subjectCategory === 'PeopleGroup',
-        identifiablePeopleCount: set.subjectCategory === 'PeopleGroup' ? 2 : (set.subjectCategory === 'People' ? 1 : 0),
-        hasIdentifiablePets: false,
-        hasPreservedHeic: false,
-        thumbFingerprint: fp,
-        similarityWarning,
-        revision: 1,
-        exif
-      };
-
-      await db.addImageWithBinary({ imageRecord, rawBuffer, thumbnailDataUrl: thumbUrl });
-      importedCount++;
-      if (exif.format === 'JPEG') newlyImportedJpgIds.push(imageRecord.id);
-      if (exif.status === 'HEIC') heicCount++;
-      else if (exif.status !== 'OK') exifWarnCount++;
-    } catch (err) {
-      showToast(`Import failed on ${file.name}: ${err.message}. Incomplete Set will not be marked Ready.`, 'danger', 5000);
+      updateGlobalLoading({
+        current: idx + 1,
+        total: files.length,
+        detail: file.name
+      });
     }
+
+    if (pinnedSharpId) {
+      const latestSet = (await db.getAllSets()).find((s) => s.setId === set.setId) || set;
+      await db.updateSet({ ...latestSet, primaryReferenceImageId: pinnedSharpId });
+    }
+  } finally {
+    finishGlobalLoading();
   }
 
   await refreshData();
@@ -4075,25 +6223,37 @@ async function handleFileImports(set, fileList) {
   } else if (exifWarnCount > 0 || similarityWarnCount > 0) {
     showToast(`Imported ${importedCount} file(s). ${exifWarnCount} EXIF warn, ${similarityWarnCount} near-duplicate warning.`, 'warn', 4200);
   } else if (importedCount > 0) {
-    showToast(`Imported ${importedCount} untouched photo(s) with verified EXIF.`, 'pass');
+    showToast(
+      slotType === 'Sharp'
+        ? 'Sharp reference saved with untouched EXIF — blur slots unlocked!'
+        : `Imported ${importedCount} untouched photo(s) with verified EXIF.`,
+      'pass'
+    );
   }
   renderSetWorkspace(set.setId);
 
-  if (
-    newlyImportedJpgIds.length > 0 &&
-    (state.meta?.aiConfig?.autoCheckOnImport || state.meta?.aiConfig?.autoCurateAfterImport) &&
-    state.geminiServerEnabled &&
-    navigator.onLine
-  ) {
+  const shouldAutoCheck = Boolean(
+    autoCheckOverride === true ||
+    slotType === 'Sharp' ||
+    state.meta?.aiConfig?.autoCheckOnImport ||
+    state.meta?.aiConfig?.autoCurateAfterImport
+  );
+  const preserveUserSlotTag = slotType !== 'auto' && slotType !== 'blur_batch';
+
+  if (newlyImportedJpgIds.length > 0 && shouldAutoCheck && state.geminiServerEnabled && navigator.onLine) {
+    const latestSet = state.sets.find((s) => s.setId === set.setId) || set;
     const items = newlyImportedJpgIds
       .map((id) => state.images.find((i) => i.id === id))
       .filter(Boolean)
-      .map((img) => ({ set, img }));
+      .map((img) => ({ set: latestSet, img }));
     if (items.length > 0) {
-      await runGeminiCheckBatch(items, { label: `${set.setId} import` });
+      await runGeminiCheckBatch(items, {
+        label: slotType === 'Sharp' ? `${latestSet.setId} Sharp Ref` : `${latestSet.setId} import`,
+        preserveUserSlotTag
+      });
 
-      if (state.meta?.aiConfig?.autoCurateAfterImport) {
-        const curSet = state.sets.find((s) => s.setId === set.setId) || set;
+      if (getRole() === 'admin' && state.meta?.aiConfig?.autoCurateAfterImport) {
+        const curSet = state.sets.find((s) => s.setId === set.setId) || latestSet;
         const curSetImgs = state.images.filter((i) => i.setId === set.setId);
         const targetCount = Number(state.meta?.aiConfig?.targetBestPerSet) || TARGET_SET_IMAGES;
         const plan = planBatchCuration(curSet, curSetImgs, { targetCount });
@@ -4131,89 +6291,113 @@ async function handleFileImports(set, fileList) {
           );
           renderSetWorkspace(curSet.setId);
         }
+      } else {
+        renderSetWorkspace(latestSet.setId);
       }
     }
   }
 }
 
 async function handleRejectedReplacement(set, rejectedImg, file) {
-  const rawBuffer = await file.arrayBuffer();
-  const rawBytes = new Uint8Array(rawBuffer);
-  const exif = parseImageBinary(rawBytes, file.name);
-  if (exif.format !== 'JPEG') {
-    showToast('Replacement file must be a genuine .JPG.', 'danger');
-    return;
-  }
-  const thumbUrl = await createUiThumbnail(rawBuffer, 'image/jpeg');
-  const replacementRecord = {
-    ...rejectedImg,
-    id: generateUid('img'),
-    originalFileName: file.name,
-    byteLength: rawBytes.length,
-    sha256: sha256Hex(rawBytes),
-    importedAt: new Date().toISOString(),
-    qaStatus: 'Awaiting QA',
-    qcStatus: 'Pending',
-    reshootReason: '',
-    secondReviewerId: '',
-    secondReviewDecision: 'Pending',
-    leadReviewerId: '',
-    leadDecision: '',
-    supersededByImageId: null,
-    replacesImageId: rejectedImg.id,
-    revision: 1,
-    exif
-  };
-  await db.replaceRejectedImageWithTraceability({
-    rejectedImage: rejectedImg,
-    replacementRecord,
-    replacementRawBuffer: rawBuffer,
-    replacementThumbnailDataUrl: thumbUrl
+  startGlobalLoading({
+    kind: 'import',
+    title: 'Uploading Replacement Photo',
+    current: 0,
+    total: 1,
+    detail: file.name
   });
-  await refreshData();
-  state.reviewPane.rightId = replacementRecord.id;
-  showToast('Replacement uploaded. Rejected original retained in traceable history.', 'pass');
-  renderSetWorkspace(set.setId);
+  try {
+    const rawBuffer = await file.arrayBuffer();
+    const rawBytes = new Uint8Array(rawBuffer);
+    const exif = parseImageBinary(rawBytes, file.name);
+    if (exif.format !== 'JPEG') {
+      showToast('Replacement file must be a genuine .JPG.', 'danger');
+      return;
+    }
+    const thumbUrl = await createUiThumbnail(rawBuffer, 'image/jpeg');
+    const replacementRecord = {
+      ...rejectedImg,
+      id: generateUid('img'),
+      originalFileName: file.name,
+      byteLength: rawBytes.length,
+      sha256: sha256Hex(rawBytes),
+      importedAt: new Date().toISOString(),
+      qaStatus: 'Awaiting QA',
+      qcStatus: 'Pending',
+      reshootReason: '',
+      secondReviewerId: '',
+      secondReviewDecision: 'Pending',
+      leadReviewerId: '',
+      leadDecision: '',
+      supersededByImageId: null,
+      replacesImageId: rejectedImg.id,
+      revision: 1,
+      exif
+    };
+    await db.replaceRejectedImageWithTraceability({
+      rejectedImage: rejectedImg,
+      replacementRecord,
+      replacementRawBuffer: rawBuffer,
+      replacementThumbnailDataUrl: thumbUrl
+    });
+    await refreshData();
+    state.reviewPane.rightId = replacementRecord.id;
+    showToast('Replacement uploaded. Rejected original retained in traceable history.', 'pass');
+    renderSetWorkspace(set.setId);
+  } finally {
+    finishGlobalLoading();
+  }
 }
 
 async function handleHeicReplacement(setId, imageId, file) {
   const existing = state.images.find((i) => i.id === imageId);
   if (!existing) return;
 
-  const newRawBuffer = await file.arrayBuffer();
-  const newBytes = new Uint8Array(newRawBuffer);
-  const newExif = parseImageBinary(newBytes, file.name);
-  const ver = verifyHeicToJpgConversion(existing.exif, newExif, file.name);
-  if (newExif.format !== 'JPEG') {
-    showToast(ver.note, 'danger', 4500);
-    return;
-  }
-
-  const preservedHeicBuffer = await db.getRawFileBuffer(imageId);
-  const newThumb = await createUiThumbnail(newRawBuffer, 'image/jpeg');
-  const updatedRecord = {
-    ...existing,
-    originalFileName: file.name,
-    byteLength: newBytes.length,
-    sha256: sha256Hex(newBytes),
-    hasPreservedHeic: Boolean(preservedHeicBuffer),
-    heicConversionStatus: ver.status,
-    heicConversionNote: ver.note,
-    exif: newExif
-  };
-
-  await db.replaceImageWithConvertedJpg({
-    imageId,
-    updatedImageRecord: updatedRecord,
-    newRawBuffer,
-    newThumbnailDataUrl: newThumb,
-    preservedHeicFileName: existing.originalFileName,
-    preservedHeicBuffer
+  startGlobalLoading({
+    kind: 'import',
+    title: 'Attaching Converted .JPG',
+    current: 0,
+    total: 1,
+    detail: file.name
   });
+  try {
+    const newRawBuffer = await file.arrayBuffer();
+    const newBytes = new Uint8Array(newRawBuffer);
+    const newExif = parseImageBinary(newBytes, file.name);
+    const ver = verifyHeicToJpgConversion(existing.exif, newExif, file.name);
+    if (newExif.format !== 'JPEG') {
+      showToast(ver.note, 'danger', 4500);
+      return;
+    }
 
-  await refreshData();
-  showToast(ver.note, ver.verified ? 'pass' : 'warn', 4500);
-  renderSetWorkspace(setId);
+    const preservedHeicBuffer = await db.getRawFileBuffer(imageId);
+    const newThumb = await createUiThumbnail(newRawBuffer, 'image/jpeg');
+    const updatedRecord = {
+      ...existing,
+      originalFileName: file.name,
+      byteLength: newBytes.length,
+      sha256: sha256Hex(newBytes),
+      hasPreservedHeic: Boolean(preservedHeicBuffer),
+      heicConversionStatus: ver.status,
+      heicConversionNote: ver.note,
+      exif: newExif
+    };
+
+    await db.replaceImageWithConvertedJpg({
+      imageId,
+      updatedImageRecord: updatedRecord,
+      newRawBuffer,
+      newThumbnailDataUrl: newThumb,
+      preservedHeicFileName: existing.originalFileName,
+      preservedHeicBuffer
+    });
+
+    await refreshData();
+    showToast(ver.note, ver.verified ? 'pass' : 'warn', 4500);
+    renderSetWorkspace(setId);
+  } finally {
+    finishGlobalLoading();
+  }
 }
 
 async function reorderImage(setId, imageId, delta) {
@@ -4235,8 +6419,215 @@ async function reorderImage(setId, imageId, delta) {
 }
 
 /* ============================================================================
- * VIEW 2: NEW SET (WITH MONTHLY BUCKETS & PHOTO GUIDE)
+ * ADMIN NEW SET MODAL & LEGACY NEW SET VIEW
  * ========================================================================== */
+function openAdminNewSetModal() {
+  const renderModalBody = () => {
+    const usedSetIds = new Set(state.meta?.usedSetIds || []);
+    const retiredSetIds = new Set(state.meta?.retiredSetIds || []);
+    for (const s of state.sets) {
+      if (!s.isDraft) usedSetIds.add(s.setId);
+    }
+    if (!state.newSetDraft.deviceId && state.devices.length > 0) {
+      state.newSetDraft.deviceId = state.devices[0].deviceId;
+    }
+    const activeAlloc = state.allocations.find(
+      (a) => a.deviceId === state.newSetDraft.deviceId && a.status !== 'completed'
+    );
+    let nextPreviewId = '';
+    let rangeWarning = '';
+    if (activeAlloc) {
+      const locked = new Set([...usedSetIds, ...retiredSetIds]);
+      let cur = Math.max(Number(activeAlloc.startNumber), Number(activeAlloc.nextNumber));
+      while (cur <= Number(activeAlloc.endNumber) && locked.has(`Set${String(cur).padStart(4, '0')}`)) cur++;
+      if (cur <= Number(activeAlloc.endNumber)) {
+        nextPreviewId = `Set${String(cur).padStart(4, '0')}`;
+      } else {
+        nextPreviewId = 'Draft (Range Exhausted)';
+        rangeWarning = `Assigned range Set${String(activeAlloc.startNumber).padStart(4, '0')}-Set${String(activeAlloc.endNumber).padStart(4, '0')} is full. Creating will save a Draft Set until a new range is assigned.`;
+      }
+    } else {
+      const nextAlloc = allocateNextSetId(
+        state.meta?.nextSetNumber || 1,
+        Array.from(new Set([...usedSetIds, ...retiredSetIds]))
+      );
+      nextPreviewId = nextAlloc.setId;
+    }
+
+    const selectedBucket = BUCKET_MAP[state.newSetDraft.collectionBucket] || COLLECTION_BUCKETS[0];
+    const previewFolder = computeSetFolderName({
+      setId: nextPreviewId.startsWith('Draft') ? 'DraftSet' : nextPreviewId,
+      subjectCategory: state.newSetDraft.subjectCategory,
+      lightingCategory: state.newSetDraft.lightingCategory,
+      deviceId: state.newSetDraft.deviceId
+    });
+
+    openModal(`
+      <div class="section-header">
+        <div>
+          <h2 class="section-title">Create New Collection Set</h2>
+          <p class="section-subtitle">
+            Reserved Set ID: <strong class="mono">${esc(nextPreviewId)}</strong>
+            ${activeAlloc ? ` • Assigned Range: Set${String(activeAlloc.startNumber).padStart(4, '0')}-Set${String(activeAlloc.endNumber).padStart(4, '0')}` : ' • Global Counter'}
+          </p>
+        </div>
+        <button id="btn-close-modal" class="btn btn-ghost btn-sm" type="button">Close</button>
+      </div>
+
+      <div class="stack-md">
+        ${rangeWarning ? `
+          <div style="padding:10px 12px; border-radius:10px; background:var(--warn-soft); color:#92400E; font-size:0.82rem; font-weight:600;">
+            ${esc(rangeWarning)}
+          </div>
+        ` : ''}
+
+        <div class="folder-preview-box">
+          <span class="folder-preview-label">Client Delivery Folder Name (Bucket: ${esc(selectedBucket.label)})</span>
+          <span class="folder-preview-value">${esc(previewFolder)}</span>
+        </div>
+
+        <div>
+          <span class="field-label">1. Monthly Collection Bucket</span>
+          <div class="chip-grid">
+            ${COLLECTION_BUCKETS.map((b) => `
+              <button type="button" class="chip-option ${state.newSetDraft.collectionBucket === b.code ? 'selected' : ''}" data-modal-pick-bucket="${b.code}">
+                <span class="chip-code">${esc(b.label)}</span>
+                <span class="chip-desc">${b.targetImages.toLocaleString()} target (${b.planningSets} Sets)</span>
+              </button>
+            `).join('')}
+          </div>
+        </div>
+
+        <div>
+          <span class="field-label">2. Client Subject Folder Code (${selectedBucket.code === 'Architecture' ? 'Select Valid Client Code — Never Architecture' : 'Mapped from Bucket'})</span>
+          ${selectedBucket.code === 'Architecture' ? `
+            <div class="chip-grid">
+              ${ARCHITECTURE_SUBJECT_PROMPTS.map((ap) => `
+                <button type="button" class="chip-option ${state.newSetDraft.subjectCategory === ap.code ? 'selected' : ''}" data-modal-pick-subject="${ap.code}">
+                  <span class="chip-code">${ap.code}</span>
+                  <span class="chip-desc">${esc(ap.hint)}</span>
+                </button>
+              `).join('')}
+              <button type="button" class="chip-option ${state.newSetDraft.subjectCategory === '' ? 'selected' : ''}" data-modal-pick-subject="">
+                <span class="chip-code">Hold for Clarification</span>
+                <span class="chip-desc">Leave unresolved until reviewer assigns a client code.</span>
+              </button>
+            </div>
+          ` : `
+            <div class="chip-grid">
+              ${SUBJECT_CATEGORIES.filter((s) => selectedBucket.allowedSubjects.includes(s.code)).map((s) => `
+                <button type="button" class="chip-option ${state.newSetDraft.subjectCategory === s.code ? 'selected' : ''}" data-modal-pick-subject="${s.code}">
+                  <span class="chip-code">${s.code}</span>
+                  <span class="chip-desc">${esc(s.desc)}</span>
+                </button>
+              `).join('')}
+            </div>
+          `}
+        </div>
+
+        <div class="controls-grid" style="margin-top:0;">
+          <div>
+            <label class="field-label" for="modal-new-set-lighting">3. Lighting Category</label>
+            <select id="modal-new-set-lighting" class="select select-sm">
+              ${LIGHTING_CATEGORIES.map((l) => `<option value="${l.code}" ${state.newSetDraft.lightingCategory === l.code ? 'selected' : ''}>${l.code} — ${esc(l.desc)}</option>`).join('')}
+            </select>
+          </div>
+          <div>
+            <label class="field-label" for="modal-new-set-device">4. Capture Device</label>
+            <select id="modal-new-set-device" class="select select-sm">
+              ${state.devices.map((d) => `<option value="${esc(d.deviceId)}" ${state.newSetDraft.deviceId === d.deviceId ? 'selected' : ''}>${esc(d.deviceId)} — ${esc(d.manufacturer)} ${esc(d.model)}</option>`).join('')}
+            </select>
+          </div>
+        </div>
+
+        <div>
+          <label class="field-label" for="modal-new-set-notes">Optional Scene / Reviewer Notes</label>
+          <input id="modal-new-set-notes" class="input" type="text" placeholder="e.g., Outdoor cafe table, shaded afternoon" value="${esc(state.newSetDraft.notes)}">
+        </div>
+
+        <div class="row-gap" style="justify-content: flex-end;">
+          <button id="btn-cancel-new-set-modal" class="btn btn-secondary" type="button">Cancel</button>
+          <button id="btn-modal-create-set" class="btn btn-primary" type="button">Create ${esc(nextPreviewId)} &amp; Open</button>
+        </div>
+      </div>
+    `);
+
+    document.getElementById('btn-close-modal')?.addEventListener('click', closeModal);
+    document.getElementById('btn-cancel-new-set-modal')?.addEventListener('click', closeModal);
+
+    modalPanel.querySelectorAll('[data-modal-pick-bucket]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const code = btn.dataset.modalPickBucket;
+        state.newSetDraft.collectionBucket = code;
+        const b = BUCKET_MAP[code];
+        state.newSetDraft.subjectCategory = b ? b.defaultClientSubject : '';
+        renderModalBody();
+      });
+    });
+
+    modalPanel.querySelectorAll('[data-modal-pick-subject]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        state.newSetDraft.subjectCategory = btn.dataset.modalPickSubject;
+        renderModalBody();
+      });
+    });
+
+    document.getElementById('modal-new-set-lighting')?.addEventListener('change', (e) => {
+      state.newSetDraft.lightingCategory = e.target.value;
+      renderModalBody();
+    });
+
+    document.getElementById('modal-new-set-device')?.addEventListener('change', (e) => {
+      state.newSetDraft.deviceId = e.target.value;
+      renderModalBody();
+    });
+
+    document.getElementById('modal-new-set-notes')?.addEventListener('input', (e) => {
+      state.newSetDraft.notes = e.target.value;
+    });
+
+    const createBtn = document.getElementById('btn-modal-create-set');
+    createBtn?.addEventListener('click', async () => {
+      const done = setButtonLoading(createBtn, 'Creating Set…');
+      try {
+        const ident = getSignedInIdentity();
+        const created = await db.createSet({
+          ...state.newSetDraft,
+          createdByEmail: ident.email,
+          createdByName: ident.name,
+          deviceLabel: getDeviceDisplayLabel(state.newSetDraft.deviceId),
+          submittedFromClient: getCaptureClientLabel()
+        });
+        state.newSetDraft.notes = '';
+        if (state.meta?.activeSession) {
+          const nextSession = {
+            ...state.meta.activeSession,
+            setIds: Array.from(new Set([...(state.meta.activeSession.setIds || []), created.setId]))
+          };
+          await db.setMetaKey('activeSession', nextSession);
+        }
+        await refreshData();
+        if (!created.isDraft) state.selectedExportSetIds.add(created.setId);
+        state.activeSetId = created.setId;
+        state.tab = 'sets';
+        closeModal();
+        showToast(
+          created.isDraft
+            ? `Saved Draft Set ${created.setId} (range exhausted).`
+            : `Created ${computeSetFolderName(created)}.`,
+          created.isDraft ? 'warn' : 'pass'
+        );
+        render();
+      } catch (err) {
+        done();
+        showToast(err.message, 'danger');
+      }
+    });
+  };
+
+  renderModalBody();
+}
+
 function renderNewSetView() {
   const usedSetIds = new Set(state.meta?.usedSetIds || []);
   const retiredSetIds = new Set(state.meta?.retiredSetIds || []);
@@ -5101,12 +7492,21 @@ function renderCoordinatorSubtab(container) {
     });
   });
 
+  const impAssBtn = document.getElementById('btn-import-assignment');
   const impAssInp = document.getElementById('input-import-assignment');
-  document.getElementById('btn-import-assignment')?.addEventListener('click', () => impAssInp?.click());
+  impAssBtn?.addEventListener('click', () => impAssInp?.click());
   impAssInp?.addEventListener('change', async (e) => {
     const file = e.target.files?.[0];
     e.target.value = '';
     if (!file) return;
+    const done = setButtonLoading(impAssBtn, 'Importing…');
+    startGlobalLoading({
+      kind: 'import',
+      title: 'Importing Assignment',
+      current: 0,
+      total: 1,
+      detail: file.name
+    });
     try {
       const parsed = parseAssignmentFile(await file.text());
       for (const dev of (parsed.allDevices || parsed.devices || [])) {
@@ -5118,6 +7518,9 @@ function renderCoordinatorSubtab(container) {
       renderCoordinatorSubtab(container);
     } catch (err) {
       showToast(err.message, 'danger');
+    } finally {
+      finishGlobalLoading();
+      done();
     }
   });
 
@@ -5135,12 +7538,21 @@ function renderCoordinatorSubtab(container) {
     showToast('Exported collector return package JSON.', 'pass');
   });
 
+  const mergeBtn = document.getElementById('btn-merge-return');
   const mergeInp = document.getElementById('input-merge-return');
-  document.getElementById('btn-merge-return')?.addEventListener('click', () => mergeInp?.click());
+  mergeBtn?.addEventListener('click', () => mergeInp?.click());
   mergeInp?.addEventListener('change', async (e) => {
     const file = e.target.files?.[0];
     e.target.value = '';
     if (!file) return;
+    const done = setButtonLoading(mergeBtn, 'Merging…');
+    startGlobalLoading({
+      kind: 'import',
+      title: 'Merging Return Package',
+      current: 0,
+      total: 1,
+      detail: file.name
+    });
     try {
       const pkg = JSON.parse(await file.text());
       const merged = mergeCoordinatorReturn({
@@ -5162,6 +7574,9 @@ function renderCoordinatorSubtab(container) {
       renderCoordinatorSubtab(container);
     } catch (err) {
       showToast(err.message, 'danger');
+    } finally {
+      finishGlobalLoading();
+      done();
     }
   });
 
@@ -5184,12 +7599,21 @@ function renderCoordinatorSubtab(container) {
     });
   });
 
+  const decBtn = document.getElementById('btn-import-client-dec');
   const decInp = document.getElementById('input-import-client-dec');
-  document.getElementById('btn-import-client-dec')?.addEventListener('click', () => decInp?.click());
+  decBtn?.addEventListener('click', () => decInp?.click());
   decInp?.addEventListener('change', async (e) => {
     const file = e.target.files?.[0];
     e.target.value = '';
     if (!file) return;
+    const done = setButtonLoading(decBtn, 'Importing…');
+    startGlobalLoading({
+      kind: 'import',
+      title: 'Importing Client Decisions',
+      current: 0,
+      total: 1,
+      detail: file.name
+    });
     try {
       const decisions = JSON.parse(await file.text());
       const res = mergeClientDecisions({
@@ -5202,6 +7626,9 @@ function renderCoordinatorSubtab(container) {
       showToast(`Matched ${res.matched} client decision(s) (${res.unmatched} unmatched).`, 'pass');
     } catch (err) {
       showToast(err.message, 'danger');
+    } finally {
+      finishGlobalLoading();
+      done();
     }
   });
 }
@@ -5530,21 +7957,30 @@ function renderDeliverySubtab(container) {
     renderDeliverySubtab(container);
   });
 
-  const runPackageExport = async (mode) => {
+  const runPackageExport = async (mode, btn = null) => {
     if (selectedSets.length === 0) {
       showToast('Select at least one non-draft Set.', 'warn');
       return;
     }
-    const password = document.getElementById('input-zip-password')?.value || '';
-    const setIds = new Set(selectedSets.map((s) => s.setId));
-    const targetImgs = state.images.filter((i) => setIds.has(i.setId));
-    const imageIds = targetImgs.map((i) => i.id);
-    const [rawBuffersByImageId, heicOriginalsByImageId] = await Promise.all([
-      db.getRawFilesMap(imageIds),
-      db.getHeicOriginalsMap(imageIds)
-    ]);
-
+    const done = setButtonLoading(btn, 'Building ZIP…');
+    startGlobalLoading({
+      kind: 'export',
+      title: 'Building Delivery Package',
+      current: 0,
+      total: selectedSets.length,
+      detail: 'Reading untouched .JPG originals…'
+    });
     try {
+      const password = document.getElementById('input-zip-password')?.value || '';
+      const setIds = new Set(selectedSets.map((s) => s.setId));
+      const targetImgs = state.images.filter((i) => setIds.has(i.setId));
+      const imageIds = targetImgs.map((i) => i.id);
+      const [rawBuffersByImageId, heicOriginalsByImageId] = await Promise.all([
+        db.getRawFilesMap(imageIds),
+        db.getHeicOriginalsMap(imageIds)
+      ]);
+      updateGlobalLoading({ current: Math.max(1, Math.floor(selectedSets.length / 2)), total: selectedSets.length, detail: 'Packaging delivery ZIP & manifest…' });
+
       const res = buildGovernedDeliveryPackage({
         sets: selectedSets,
         imagesBySetId: imgMap,
@@ -5571,41 +8007,59 @@ function renderDeliverySubtab(container) {
       renderDeliverySubtab(container);
     } catch (err) {
       showToast(err.message, 'danger', 5000);
+    } finally {
+      finishGlobalLoading();
+      done();
     }
   };
 
-  document.getElementById('btn-export-client')?.addEventListener('click', () => runPackageExport('client_delivery'));
-  document.getElementById('btn-export-staging')?.addEventListener('click', () => runPackageExport('staging_unencrypted'));
-  document.getElementById('btn-export-draft')?.addEventListener('click', () => runPackageExport('internal_draft'));
+  const clientExportBtn = document.getElementById('btn-export-client');
+  const stagingExportBtn = document.getElementById('btn-export-staging');
+  const draftExportBtn = document.getElementById('btn-export-draft');
+  clientExportBtn?.addEventListener('click', () => runPackageExport('client_delivery', clientExportBtn));
+  stagingExportBtn?.addEventListener('click', () => runPackageExport('staging_unencrypted', stagingExportBtn));
+  draftExportBtn?.addEventListener('click', () => runPackageExport('internal_draft', draftExportBtn));
 
-  document.getElementById('btn-export-xlsx')?.addEventListener('click', () => {
+  const xlsxBtn = document.getElementById('btn-export-xlsx');
+  xlsxBtn?.addEventListener('click', () => {
     if (selectedSets.length === 0) return;
-    const imageRows = buildManifestRows({
-      sets: selectedSets,
-      imagesBySetId: imgMap,
-      devices: state.devices,
-      excludeNonDeliverable: true
-    });
-    const xlsxBytes = buildDeliveryManifestXlsx({ imageRows, devices: state.devices });
-    triggerDownload(xlsxBytes, 'Delivery_Manifest.xlsx', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
-    showToast(`Exported Delivery_Manifest.xlsx (${imageRows.length} deliverable rows).`, 'pass');
+    const done = setButtonLoading(xlsxBtn, 'Generating…');
+    try {
+      const imageRows = buildManifestRows({
+        sets: selectedSets,
+        imagesBySetId: imgMap,
+        devices: state.devices,
+        excludeNonDeliverable: true
+      });
+      const xlsxBytes = buildDeliveryManifestXlsx({ imageRows, devices: state.devices });
+      triggerDownload(xlsxBytes, 'Delivery_Manifest.xlsx', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+      showToast(`Exported Delivery_Manifest.xlsx (${imageRows.length} deliverable rows).`, 'pass');
+    } finally {
+      done();
+    }
   });
 
-  document.getElementById('btn-export-internal-report')?.addEventListener('click', () => {
-    const metrics = computeQuotaMetrics({
-      sets: state.sets,
-      images: state.images,
-      devices: state.devices,
-      allocations: state.allocations,
-      deliveryRevisions: state.deliveryRevisions,
-      campaign: state.meta?.campaign || {},
-      zoomPct: state.meta?.zoomTargetPct || 10,
-      mode: state.meta?.quotaMode || 'batch',
-      approvalBasis: state.meta?.approvalBasis || 'all_eligible'
-    });
-    const json = buildInternalProgressReport({ metrics, campaign: state.meta?.campaign, preflight });
-    triggerDownload(json, `ACES_Internal_Progress_${new Date().toISOString().slice(0, 10)}.json`, 'application/json');
-    showToast('Internal progress report exported.', 'pass');
+  const reportBtn = document.getElementById('btn-export-internal-report');
+  reportBtn?.addEventListener('click', () => {
+    const done = setButtonLoading(reportBtn, 'Exporting…');
+    try {
+      const metrics = computeQuotaMetrics({
+        sets: state.sets,
+        images: state.images,
+        devices: state.devices,
+        allocations: state.allocations,
+        deliveryRevisions: state.deliveryRevisions,
+        campaign: state.meta?.campaign || {},
+        zoomPct: state.meta?.zoomTargetPct || 10,
+        mode: state.meta?.quotaMode || 'batch',
+        approvalBasis: state.meta?.approvalBasis || 'all_eligible'
+      });
+      const json = buildInternalProgressReport({ metrics, campaign: state.meta?.campaign, preflight });
+      triggerDownload(json, `ACES_Internal_Progress_${new Date().toISOString().slice(0, 10)}.json`, 'application/json');
+      showToast('Internal progress report exported.', 'pass');
+    } finally {
+      done();
+    }
   });
 
   container.querySelectorAll('[data-verify-desktop-zip]').forEach((btn) => {
@@ -5647,36 +8101,62 @@ function renderDeliverySubtab(container) {
     });
   });
 
-  document.getElementById('btn-full-backup-zip')?.addEventListener('click', async () => {
-    const ids = state.images.map((i) => i.id);
-    const [rawBuffersByImageId, heicOriginalsByImageId] = await Promise.all([
-      db.getRawFilesMap(ids),
-      db.getHeicOriginalsMap(ids)
-    ]);
-    const pkg = buildVerifiedBatchBackupZip({
-      meta: state.meta,
-      campaign: state.meta?.campaign,
-      governance: state.meta?.governance,
-      devices: state.devices,
-      allocations: state.allocations,
-      sets: state.sets,
-      images: state.images,
-      consents: state.consents,
-      deliveryRevisions: state.deliveryRevisions,
-      conflicts: state.conflicts,
-      rawBuffersByImageId,
-      heicOriginalsByImageId
+  const fullBackupBtn = document.getElementById('btn-full-backup-zip');
+  fullBackupBtn?.addEventListener('click', async () => {
+    const done = setButtonLoading(fullBackupBtn, 'Backing Up…');
+    startGlobalLoading({
+      kind: 'export',
+      title: 'Building Verified Full Backup',
+      current: 0,
+      total: Math.max(1, state.images.length),
+      detail: 'Reading binaries & computing SHA-256…'
     });
-    triggerDownload(pkg.zipBytes, pkg.fileName, 'application/zip');
-    showToast(`Exported verified full backup (${pkg.fileCount} binary files checksummed).`, 'pass', 4500);
+    try {
+      const ids = state.images.map((i) => i.id);
+      const [rawBuffersByImageId, heicOriginalsByImageId] = await Promise.all([
+        db.getRawFilesMap(ids),
+        db.getHeicOriginalsMap(ids)
+      ]);
+      updateGlobalLoading({ current: ids.length, total: Math.max(1, ids.length), detail: 'Writing backup ZIP…' });
+      const pkg = buildVerifiedBatchBackupZip({
+        meta: state.meta,
+        campaign: state.meta?.campaign,
+        governance: state.meta?.governance,
+        devices: state.devices,
+        allocations: state.allocations,
+        sets: state.sets,
+        images: state.images,
+        consents: state.consents,
+        deliveryRevisions: state.deliveryRevisions,
+        conflicts: state.conflicts,
+        rawBuffersByImageId,
+        heicOriginalsByImageId
+      });
+      triggerDownload(pkg.zipBytes, pkg.fileName, 'application/zip');
+      showToast(`Exported verified full backup (${pkg.fileCount} binary files checksummed).`, 'pass', 4500);
+    } catch (err) {
+      showToast(err.message, 'danger', 5000);
+    } finally {
+      finishGlobalLoading();
+      done();
+    }
   });
 
+  const fullRestoreBtn = document.getElementById('btn-restore-full-zip');
   const fullRestoreInp = document.getElementById('input-restore-full-zip');
-  document.getElementById('btn-restore-full-zip')?.addEventListener('click', () => fullRestoreInp?.click());
+  fullRestoreBtn?.addEventListener('click', () => fullRestoreInp?.click());
   fullRestoreInp?.addEventListener('change', async (e) => {
     const file = e.target.files?.[0];
     e.target.value = '';
     if (!file) return;
+    const done = setButtonLoading(fullRestoreBtn, 'Restoring…');
+    startGlobalLoading({
+      kind: 'import',
+      title: 'Verifying & Restoring Full Backup',
+      current: 0,
+      total: 1,
+      detail: file.name
+    });
     try {
       const verified = parseAndVerifyBatchBackupZip(new Uint8Array(await file.arrayBuffer()));
       await db.restoreVerifiedBatchBackup(verified);
@@ -5685,6 +8165,9 @@ function renderDeliverySubtab(container) {
       renderDeliverySubtab(container);
     } catch (err) {
       showToast(err.message, 'danger', 5000);
+    } finally {
+      finishGlobalLoading();
+      done();
     }
   });
 
@@ -5703,12 +8186,21 @@ function renderDeliverySubtab(container) {
     showToast('Downloaded metadata-only JSON backup.', 'pass');
   });
 
+  const restoreBtn = document.getElementById('btn-restore-backup');
   const restoreInput = document.getElementById('input-restore-backup');
-  document.getElementById('btn-restore-backup')?.addEventListener('click', () => restoreInput?.click());
+  restoreBtn?.addEventListener('click', () => restoreInput?.click());
   restoreInput?.addEventListener('change', async (e) => {
     const file = e.target.files?.[0];
     e.target.value = '';
     if (!file) return;
+    const done = setButtonLoading(restoreBtn, 'Restoring…');
+    startGlobalLoading({
+      kind: 'import',
+      title: 'Restoring Metadata Backup',
+      current: 0,
+      total: 1,
+      detail: file.name
+    });
     try {
       const parsed = parseJsonBackup(await file.text());
       await db.restoreBackupData(parsed);
@@ -5717,6 +8209,9 @@ function renderDeliverySubtab(container) {
       renderDeliverySubtab(container);
     } catch (err) {
       showToast(err.message, 'danger');
+    } finally {
+      finishGlobalLoading();
+      done();
     }
   });
 }
@@ -5804,14 +8299,30 @@ function renderSupabaseSubtab(container) {
     showToast('Supabase config saved locally.', 'pass');
   });
 
-  document.getElementById('btn-supa-test')?.addEventListener('click', async () => {
-    const c = await saveCfg();
-    state.supabaseTestResult = await testSupabaseConnection(c);
-    renderSupabaseSubtab(container);
+  const supaTestBtn = document.getElementById('btn-supa-test');
+  supaTestBtn?.addEventListener('click', async () => {
+    const done = setButtonLoading(supaTestBtn, 'Testing…');
+    try {
+      const c = await saveCfg();
+      state.supabaseTestResult = await testSupabaseConnection(c);
+      renderSupabaseSubtab(container);
+    } finally {
+      done();
+    }
   });
 
-  const doPush = async (uploadOriginals) => {
+  const supaPushMetaBtn = document.getElementById('btn-supa-push');
+  const supaPushRawBtn = document.getElementById('btn-supa-push-raw');
+  const doPush = async (uploadOriginals, btn = null) => {
     const c = await saveCfg();
+    const done = setButtonLoading(btn, uploadOriginals ? 'Pushing Originals…' : 'Pushing Metadata…');
+    startGlobalLoading({
+      kind: 'upload',
+      title: uploadOriginals ? 'Pushing Workspace & Originals' : 'Pushing Workspace Metadata',
+      current: 0,
+      total: Math.max(1, state.images.length),
+      detail: 'Preparing sync…'
+    });
     try {
       const rawMap = uploadOriginals
         ? await db.getRawFilesMap(state.images.map((i) => i.id))
@@ -5833,19 +8344,46 @@ function renderSupabaseSubtab(container) {
         thumbnailsByImageId: state.thumbnails,
         uploadOriginals,
         uploadThumbnails: uploadOriginals,
-        uploadConsents: uploadOriginals
+        uploadConsents: uploadOriginals,
+        onProgress: ({ phase, current, total, phaseCurrent, phaseTotal, label }) => {
+          const msg = phase === 'originals'
+            ? `Uploading original ${phaseCurrent}/${phaseTotal}: ${label}`
+            : (phase === 'thumbnails'
+              ? `Uploading preview ${phaseCurrent}/${phaseTotal}`
+              : (phase === 'consents'
+                ? `Uploading consent ${phaseCurrent}/${phaseTotal}: ${label}`
+                : (label || 'Syncing workspace metadata…')));
+          updateGlobalLoading({
+            current,
+            total,
+            detail: msg
+          });
+        }
       });
       showToast(`Synced ${res.pushedSets} Sets & ${res.pushedImages} images to Supabase (${res.storageUploaded} binaries uploaded).`, 'pass', 4500);
+      renderSupabaseSubtab(container);
     } catch (err) {
       showToast(err.message, 'danger', 5000);
+    } finally {
+      finishGlobalLoading();
+      done();
     }
   };
 
-  document.getElementById('btn-supa-push')?.addEventListener('click', () => doPush(false));
-  document.getElementById('btn-supa-push-raw')?.addEventListener('click', () => doPush(true));
+  supaPushMetaBtn?.addEventListener('click', () => doPush(false, supaPushMetaBtn));
+  supaPushRawBtn?.addEventListener('click', () => doPush(true, supaPushRawBtn));
 
-  document.getElementById('btn-supa-pull')?.addEventListener('click', async () => {
+  const supaPullBtn = document.getElementById('btn-supa-pull');
+  supaPullBtn?.addEventListener('click', async () => {
     const c = await saveCfg();
+    const done = setButtonLoading(supaPullBtn, 'Pulling…');
+    startGlobalLoading({
+      kind: 'sync',
+      title: 'Pulling from Supabase',
+      current: 0,
+      total: 0,
+      detail: 'Downloading latest sets & QA decisions…'
+    });
     try {
       const pulled = await pullWorkspaceFromSupabase(c);
       await db.applySupabasePull(pulled);
@@ -5855,6 +8393,9 @@ function renderSupabaseSubtab(container) {
       hydrateMissingRemoteThumbnails(state.images);
     } catch (err) {
       showToast(err.message, 'danger', 5000);
+    } finally {
+      finishGlobalLoading();
+      done();
     }
   });
 }
@@ -5932,7 +8473,7 @@ async function openOfflineDiagnosticsModal() {
   document.getElementById('btn-close-modal')?.addEventListener('click', closeModal);
 }
 
-function openEditSetModal(set) {
+function openEditSetModal(set, { allowDelete = false } = {}) {
   openModal(`
     <div class="section-header">
       <h2 class="section-title">Edit Set ${esc(set.setId)}</h2>
@@ -5968,31 +8509,66 @@ function openEditSetModal(set) {
         <label class="field-label" for="edit-set-notes">Notes</label>
         <input id="edit-set-notes" class="input" type="text" value="${esc(set.notes || '')}">
       </div>
-      <div class="row-gap" style="justify-content: flex-end;">
-        <button id="btn-cancel-edit-set" class="btn btn-secondary" type="button">Cancel</button>
-        <button class="btn btn-primary" type="submit">Save Set</button>
+      <div class="${allowDelete ? 'row-between' : 'row-gap'}" style="${allowDelete ? '' : 'justify-content: flex-end;'}">
+        ${allowDelete ? '<button id="btn-modal-delete-set" class="btn btn-danger" type="button">Delete Set</button>' : ''}
+        <div class="row-gap">
+          <button id="btn-cancel-edit-set" class="btn btn-secondary" type="button">Cancel</button>
+          <button id="btn-save-edit-set" class="btn btn-primary" type="submit">Save Set</button>
+        </div>
       </div>
     </form>
   `);
 
   document.getElementById('btn-close-modal')?.addEventListener('click', closeModal);
   document.getElementById('btn-cancel-edit-set')?.addEventListener('click', closeModal);
+
+  const modalDeleteBtn = document.getElementById('btn-modal-delete-set');
+  modalDeleteBtn?.addEventListener('click', async () => {
+    if (!confirm(`Delete ${set.setId}? ${set.setId} will remain permanently retired and never reused.`)) return;
+    const done = setButtonLoading(modalDeleteBtn, 'Deleting…');
+    try {
+      await db.deleteSet(set.setId);
+      if (state.meta?.activeSession?.setIds?.includes(set.setId)) {
+        const nextSession = {
+          ...state.meta.activeSession,
+          setIds: state.meta.activeSession.setIds.filter((id) => id !== set.setId)
+        };
+        await db.setMetaKey('activeSession', nextSession);
+      }
+      await refreshData();
+      state.activeSetId = null;
+      closeModal();
+      showToast(`Deleted & retired ${set.setId}.`, 'warn');
+      render();
+    } catch (err) {
+      done();
+      showToast(err.message, 'danger');
+    }
+  });
+
   document.getElementById('form-edit-set')?.addEventListener('submit', async (e) => {
     e.preventDefault();
-    const updated = {
-      ...set,
-      collectionBucket: document.getElementById('edit-set-bucket').value,
-      subjectCategory: document.getElementById('edit-set-subject').value,
-      lightingCategory: document.getElementById('edit-set-lighting').value,
-      deviceId: document.getElementById('edit-set-device').value,
-      notes: document.getElementById('edit-set-notes').value.trim(),
-      needsLegacyReview: false
-    };
-    await db.updateSet(updated);
-    await refreshData();
-    closeModal();
-    showToast(`Updated ${computeSetFolderName(updated)}.`, 'pass');
-    renderSetWorkspace(set.setId);
+    const saveBtn = document.getElementById('btn-save-edit-set');
+    const done = setButtonLoading(saveBtn, 'Saving…');
+    try {
+      const updated = {
+        ...set,
+        collectionBucket: document.getElementById('edit-set-bucket').value,
+        subjectCategory: document.getElementById('edit-set-subject').value,
+        lightingCategory: document.getElementById('edit-set-lighting').value,
+        deviceId: document.getElementById('edit-set-device').value,
+        notes: document.getElementById('edit-set-notes').value.trim(),
+        needsLegacyReview: false
+      };
+      await db.updateSet(updated);
+      await refreshData();
+      closeModal();
+      showToast(`Updated ${computeSetFolderName(updated)}.`, 'pass');
+      renderSetWorkspace(set.setId);
+    } catch (err) {
+      done();
+      showToast(err.message, 'danger');
+    }
   });
 }
 
@@ -6087,7 +8663,7 @@ function openConsentModal(set) {
 
       <div class="row-gap" style="justify-content: flex-end;">
         <button id="btn-cancel-consent" class="btn btn-secondary" type="button">Cancel</button>
-        <button class="btn btn-pass" type="submit">Save Signed Consent Record</button>
+        <button id="btn-save-consent" class="btn btn-pass" type="submit">Save Signed Consent Record</button>
       </div>
     </form>
   `);
@@ -6103,31 +8679,42 @@ function openConsentModal(set) {
     btn.addEventListener('click', async () => {
       const rec = state.consents.find((c) => c.id === btn.dataset.downloadConsent);
       if (!rec) return;
-      let buf = rec.pngBuffer;
-      if (!buf && rec.pngStoragePath) {
-        const cfg = state.meta?.supabaseConfig || {};
-        buf = await downloadConsentPngFromSupabaseStorage({
-          url: cfg.url,
-          anonKey: cfg.anonKey,
-          objectPath: rec.pngStoragePath
-        });
-        if (buf) {
-          await db.saveConsent({ ...rec, pngBuffer: buf });
-          await refreshData();
+      const done = setButtonLoading(btn, 'Downloading…');
+      try {
+        let buf = rec.pngBuffer;
+        if (!buf && rec.pngStoragePath) {
+          const cfg = state.meta?.supabaseConfig || {};
+          buf = await downloadConsentPngFromSupabaseStorage({
+            url: cfg.url,
+            anonKey: cfg.anonKey,
+            objectPath: rec.pngStoragePath
+          });
+          if (buf) {
+            await db.saveConsent({ ...rec, pngBuffer: buf });
+            await refreshData();
+          }
         }
+        if (buf) triggerDownload(buf, `${set.setId}_${rec.participantId || 'Consent'}.png`, 'image/png');
+        else showToast('Consent PNG is not available locally or in Supabase Storage yet.', 'warn');
+      } finally {
+        done();
       }
-      if (buf) triggerDownload(buf, `${set.setId}_${rec.participantId || 'Consent'}.png`, 'image/png');
-      else showToast('Consent PNG is not available locally or in Supabase Storage yet.', 'warn');
     });
   });
 
   modalPanel.querySelectorAll('[data-delete-consent]').forEach((btn) => {
     btn.addEventListener('click', async () => {
-      await db.deleteConsent(btn.dataset.deleteConsent);
-      await refreshData();
-      closeModal();
-      openConsentModal(set);
-      renderSetWorkspace(set.setId);
+      const done = setButtonLoading(btn, 'Removing…');
+      try {
+        await db.deleteConsent(btn.dataset.deleteConsent);
+        await refreshData();
+        closeModal();
+        openConsentModal(set);
+        renderSetWorkspace(set.setId);
+      } catch (err) {
+        done();
+        showToast(err.message, 'danger');
+      }
     });
   });
 
@@ -6143,62 +8730,146 @@ function openConsentModal(set) {
       return;
     }
 
-    const clauses = Object.fromEntries(clauseChecks.map((c) => [c.value, c.checked]));
-    const participantId = document.getElementById('consent-pid').value.trim() || suggestedPid;
-    const consentCategory = document.getElementById('consent-cat').value;
-    const signerRole = document.getElementById('consent-role').value;
-    const scopeType = document.getElementById('consent-scope').value;
-    const signedAt = new Date().toISOString();
+    const saveConsentBtn = document.getElementById('btn-save-consent');
+    const done = setButtonLoading(saveConsentBtn, 'Saving…');
+    try {
+      const clauses = Object.fromEntries(clauseChecks.map((c) => [c.value, c.checked]));
+      const participantId = document.getElementById('consent-pid').value.trim() || suggestedPid;
+      const consentCategory = document.getElementById('consent-cat').value;
+      const signerRole = document.getElementById('consent-role').value;
+      const scopeType = document.getElementById('consent-scope').value;
+      const signedAt = new Date().toISOString();
 
-    const pngBuffer = await renderConsentRecordPng({
-      setId: set.setId,
-      setIds: [set.setId],
-      folderName,
-      participantId,
-      consentCategory,
-      scopeType,
-      coveredSubjectsCount: 1,
-      signerRole,
-      subjectCategory: set.subjectCategory || 'Unspecified',
-      clauses,
-      signedAtIso: signedAt,
-      signatureCanvas: canvasEl
-    });
+      const pngBuffer = await renderConsentRecordPng({
+        setId: set.setId,
+        setIds: [set.setId],
+        folderName,
+        participantId,
+        consentCategory,
+        scopeType,
+        coveredSubjectsCount: 1,
+        signerRole,
+        subjectCategory: set.subjectCategory || 'Unspecified',
+        clauses,
+        signedAtIso: signedAt,
+        signatureCanvas: canvasEl
+      });
 
-    await db.saveConsent({
-      id: generateUid('con'),
-      setId: set.setId,
-      setIds: [set.setId],
-      imageIds: [],
-      folderName,
-      participantId,
-      consentCategory,
-      scopeType,
-      coveredSubjectsCount: 1,
-      signerRole,
-      subjectCategory: set.subjectCategory,
-      clauses,
-      signedAt,
-      pngBuffer
-    });
+      await db.saveConsent({
+        id: generateUid('con'),
+        setId: set.setId,
+        setIds: [set.setId],
+        imageIds: [],
+        folderName,
+        participantId,
+        consentCategory,
+        scopeType,
+        coveredSubjectsCount: 1,
+        signerRole,
+        subjectCategory: set.subjectCategory,
+        clauses,
+        signedAt,
+        pngBuffer
+      });
 
-    await refreshData();
-    closeModal();
-    showToast(`Anonymous consent ${participantId} saved for ${set.setId}.`, 'pass');
-    renderSetWorkspace(set.setId);
+      await refreshData();
+      closeModal();
+      showToast(`Anonymous consent ${participantId} saved for ${set.setId}.`, 'pass');
+      renderSetWorkspace(set.setId);
+    } catch (err) {
+      done();
+      showToast(err.message, 'danger');
+    }
   });
 }
 
 async function openSettingsModal() {
+  const isAdmin = getRole() === 'admin';
   const est = await db.getStorageEstimate();
   const usedSetIds = state.meta?.usedSetIds || [];
   const retiredSetIds = state.meta?.retiredSetIds || [];
   const nextNum = Number(state.meta?.nextSetNumber) || 1;
   const nextAlloc = allocateNextSetId(nextNum, [...usedSetIds, ...retiredSetIds]);
+  const defaultDev = state.meta?.defaultDeviceId || state.newSetDraft.deviceId || state.devices[0]?.deviceId || 'D01';
+
+  if (!isAdmin) {
+    openModal(`
+      <div class="section-header">
+        <h2 class="section-title">Profile &amp; Capture Preferences</h2>
+        <button id="btn-close-modal" class="btn btn-ghost btn-sm" type="button">Close</button>
+      </div>
+
+      <div class="stack-md">
+        <form id="form-collector-profile" class="stack-md" style="padding:12px; border:1px solid var(--border); border-radius:11px;">
+          <div class="controls-grid" style="margin-top:0;">
+            <div>
+              <label class="field-label" for="inp-collector-id">Active Collector ID</label>
+              <input id="inp-collector-id" class="input input-sm mono" type="text" required value="${esc(state.meta?.activeCollectorId || 'Collector-1')}">
+            </div>
+            <div>
+              <label class="field-label" for="inp-default-device">Default Smartphone</label>
+              <select id="inp-default-device" class="select select-sm">
+                ${state.devices.map((d) => `<option value="${esc(d.deviceId)}" ${defaultDev === d.deviceId ? 'selected' : ''}>${esc(d.deviceId)} — ${esc(d.manufacturer)} ${esc(d.model)}</option>`).join('')}
+              </select>
+            </div>
+          </div>
+          <div class="row-gap" style="justify-content:flex-end;">
+            <button id="btn-save-collector-profile" class="btn btn-primary btn-sm" type="submit">Save Profile</button>
+          </div>
+        </form>
+
+        <div style="padding: 12px; border-radius: 11px; background: var(--accent-soft); border: 1px solid #BFDBFE;">
+          <div style="font-weight: 700; font-size: 0.88rem; color: #1E3A8A;">iOS Camera &amp; Import Pre-Flight Reminder</div>
+          <p style="margin: 6px 0 10px; font-size: 0.8rem; color: #1E40AF;">
+            1. iPhone Settings → Camera → Formats → <strong>Most Compatible</strong> (native .JPG).<br>
+            2. In iOS Photo Library picker, tap <strong>Options → Format: Current / All Photos Data</strong> (or import via <strong>Files</strong>).
+          </p>
+          <button id="btn-reshow-banner" class="btn btn-secondary btn-sm" type="button">Show Pre-Flight Banner on Main Screen</button>
+        </div>
+
+        <div style="padding: 12px; border: 1px solid var(--border); border-radius: 11px; font-size: 0.82rem;">
+          <strong>Local Vault Storage:</strong>
+          ${est && est.usage !== undefined
+            ? `${formatBytes(est.usage)} used${est.quota ? ` of ${formatBytes(est.quota)} available` : ''}`
+            : `${state.images.length} stored photo(s) locally`}
+        </div>
+      </div>
+    `);
+
+    document.getElementById('btn-close-modal')?.addEventListener('click', closeModal);
+    document.getElementById('btn-reshow-banner')?.addEventListener('click', async () => {
+      await db.setMetaKey('preflightDismissed', false);
+      await refreshData();
+      updatePreflightBanner();
+      closeModal();
+      showToast('iOS Pre-Flight banner restored.', 'info');
+    });
+
+    document.getElementById('form-collector-profile')?.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const saveBtn = document.getElementById('btn-save-collector-profile');
+      const done = setButtonLoading(saveBtn, 'Saving…');
+      try {
+        const collectorId = document.getElementById('inp-collector-id').value.trim() || 'Collector-1';
+        const deviceId = document.getElementById('inp-default-device').value;
+        await db.setMetaKey('activeCollectorId', collectorId);
+        await db.setMetaKey('defaultDeviceId', deviceId);
+        state.newSetDraft.deviceId = deviceId;
+        await refreshData();
+        closeModal();
+        showToast(`Saved Collector profile (${collectorId} • ${deviceId}).`, 'pass');
+        render();
+      } catch (err) {
+        done();
+        showToast(err.message, 'danger');
+      }
+    });
+    return;
+  }
 
   openModal(`
     <div class="section-header">
-      <h2 class="section-title">Settings, Reviewer ID &amp; iOS Pre-Flight</h2>
+      <h2 class="section-title">Admin Settings, Reviewer ID &amp; Automation</h2>
       <button id="btn-close-modal" class="btn btn-ghost btn-sm" type="button">Close</button>
     </div>
 
@@ -6222,7 +8893,7 @@ async function openSettingsModal() {
           <input id="inp-reviewer-id" class="input input-sm mono" type="text" value="${esc(state.meta?.activeReviewerId || 'Reviewer-1')}">
         </div>
         <div>
-          <button class="btn btn-secondary btn-sm btn-block" type="submit">Save IDs</button>
+          <button id="btn-save-ids" class="btn btn-secondary btn-sm btn-block" type="submit">Save IDs</button>
         </div>
       </form>
 
@@ -6236,7 +8907,7 @@ async function openSettingsModal() {
           ${usedSetIds.length} used &amp; ${retiredSetIds.length} retired Set IDs are permanently locked against reuse.
         </p>
         <div>
-          <button class="btn btn-primary btn-sm" type="submit">Update Counter</button>
+          <button id="btn-update-counter" class="btn btn-primary btn-sm" type="submit">Update Counter</button>
         </div>
       </form>
 
@@ -6332,21 +9003,33 @@ async function openSettingsModal() {
 
   document.getElementById('form-identity-cfg')?.addEventListener('submit', async (e) => {
     e.preventDefault();
-    await db.setMetaKey('activeCollectorId', document.getElementById('inp-collector-id').value.trim() || 'Collector-1');
-    await db.setMetaKey('activeReviewerId', document.getElementById('inp-reviewer-id').value.trim() || 'Reviewer-1');
-    await refreshData();
-    showToast('Collector & Reviewer IDs saved.', 'pass');
+    const btn = document.getElementById('btn-save-ids');
+    const done = setButtonLoading(btn, 'Saving…');
+    try {
+      await db.setMetaKey('activeCollectorId', document.getElementById('inp-collector-id').value.trim() || 'Collector-1');
+      await db.setMetaKey('activeReviewerId', document.getElementById('inp-reviewer-id').value.trim() || 'Reviewer-1');
+      await refreshData();
+      showToast('Collector & Reviewer IDs saved.', 'pass');
+    } finally {
+      done();
+    }
   });
 
   document.getElementById('form-set-counter')?.addEventListener('submit', async (e) => {
     e.preventDefault();
-    const rawNum = Math.max(1, Math.floor(Number(document.getElementById('input-next-set-num').value) || 1));
-    const checkAlloc = allocateNextSetId(rawNum, [...usedSetIds, ...retiredSetIds]);
-    await db.setMetaKey('nextSetNumber', checkAlloc.assignedNumber);
-    await refreshData();
-    closeModal();
-    showToast(`Next Set ID will be ${checkAlloc.setId}.`, 'pass');
-    render();
+    const btn = document.getElementById('btn-update-counter');
+    const done = setButtonLoading(btn, 'Updating…');
+    try {
+      const rawNum = Math.max(1, Math.floor(Number(document.getElementById('input-next-set-num').value) || 1));
+      const checkAlloc = allocateNextSetId(rawNum, [...usedSetIds, ...retiredSetIds]);
+      await db.setMetaKey('nextSetNumber', checkAlloc.assignedNumber);
+      await refreshData();
+      closeModal();
+      showToast(`Next Set ID will be ${checkAlloc.setId}.`, 'pass');
+      render();
+    } finally {
+      done();
+    }
   });
 }
 
@@ -6365,8 +9048,9 @@ function openStartSessionModal(opts = {}) {
   let draftBucket = presetBucket || state.newSetDraft.collectionBucket || 'FoodDaily';
   let draftSubject = BUCKET_MAP[draftBucket]?.defaultClientSubject || state.newSetDraft.subjectCategory || 'DailyObject';
   let draftLighting = state.newSetDraft.lightingCategory || 'Daylight';
+  const ident = getSignedInIdentity();
   let draftDevice = state.newSetDraft.deviceId || state.devices[0]?.deviceId || 'D01';
-  let draftCollector = state.meta?.activeCollectorId || 'Collector-1';
+  let draftCollector = ident.name || state.meta?.activeCollectorId || 'Collector-1';
 
   const metrics = computeQuotaMetrics({
     sets: state.sets,
@@ -6443,7 +9127,7 @@ function openStartSessionModal(opts = {}) {
 
         <div class="row-gap" style="justify-content: flex-end;">
           <button id="btn-cancel-ss" class="btn btn-secondary" type="button">Cancel</button>
-          <button class="btn btn-primary" type="submit">▶ Begin Session</button>
+          <button id="btn-submit-start-session" class="btn btn-primary" type="submit">▶ Begin Session</button>
         </div>
       </form>
     `);
@@ -6464,61 +9148,77 @@ function openStartSessionModal(opts = {}) {
 
     document.getElementById('form-start-session')?.addEventListener('submit', async (e) => {
       e.preventDefault();
-      const createFirst = Boolean(document.getElementById('ss-create-first')?.checked);
-      const collectorId = (document.getElementById('ss-collector').value || '').trim() || 'Collector-1';
-      const deviceId = document.getElementById('ss-device').value;
-      const collectionBucket = document.getElementById('ss-bucket').value;
-      const subjectCategory = document.getElementById('ss-subject').value;
-      const lightingCategory = document.getElementById('ss-lighting').value;
+      const submitBtn = document.getElementById('btn-submit-start-session');
+      const done = setButtonLoading(submitBtn, 'Starting…');
+      try {
+        const createFirst = Boolean(document.getElementById('ss-create-first')?.checked);
+        const collectorId = (document.getElementById('ss-collector').value || '').trim() || ident.name || 'Collector-1';
+        const deviceId = document.getElementById('ss-device').value;
+        const devLabel = getDeviceDisplayLabel(deviceId);
+        const clientLabel = getCaptureClientLabel();
+        const collectionBucket = document.getElementById('ss-bucket').value;
+        const subjectCategory = document.getElementById('ss-subject').value;
+        const lightingCategory = document.getElementById('ss-lighting').value;
 
-      state.newSetDraft = {
-        collectionBucket,
-        subjectCategory,
-        lightingCategory,
-        deviceId,
-        notes: ''
-      };
+        state.newSetDraft = {
+          collectionBucket,
+          subjectCategory,
+          lightingCategory,
+          deviceId,
+          notes: ''
+        };
 
-      const sessionObj = {
-        id: generateUid('sess'),
-        startedAt: new Date().toISOString(),
-        collectorId,
-        deviceId,
-        collectionBucket,
-        subjectCategory,
-        lightingCategory,
-        setIds: []
-      };
+        const sessionObj = {
+          id: generateUid('sess'),
+          startedAt: new Date().toISOString(),
+          collectorId,
+          collectorEmail: ident.email,
+          deviceId,
+          deviceLabel: devLabel,
+          clientDevice: clientLabel,
+          collectionBucket,
+          subjectCategory,
+          lightingCategory,
+          setIds: []
+        };
 
-      await db.setMetaKey('activeCollectorId', collectorId);
+        await db.setMetaKey('activeCollectorId', collectorId);
 
-      let firstSet = null;
-      if (createFirst) {
-        firstSet = await db.createSet(state.newSetDraft);
-        sessionObj.setIds.push(firstSet.setId);
-      }
+        let firstSet = null;
+        if (createFirst) {
+          firstSet = await db.createSet({
+            ...state.newSetDraft,
+            createdByEmail: ident.email,
+            createdByName: collectorId,
+            deviceLabel: devLabel,
+            submittedFromClient: clientLabel
+          });
+          sessionObj.setIds.push(firstSet.setId);
+        }
 
-      await db.setMetaKey('activeSession', sessionObj);
-      await refreshData();
-      closeModal();
+        await db.setMetaKey('activeSession', sessionObj);
+        await refreshData();
+        closeModal();
 
-      if (firstSet) {
-        if (!firstSet.isDraft) state.selectedExportSetIds.add(firstSet.setId);
-        state.activeSetId = firstSet.setId;
-      }
-      state.tab = 'sets';
-      document.querySelectorAll('.nav-item').forEach((btn) => {
-        btn.classList.toggle('active', btn.dataset.tab === 'sets');
-      });
-      render();
-      showToast(`Collection session started (${collectorId} • ${deviceId}).`, 'pass');
+        if (firstSet) {
+          if (!firstSet.isDraft) state.selectedExportSetIds.add(firstSet.setId);
+          state.activeSetId = firstSet.setId;
+        }
+        const isCollector = getRole() === 'collector';
+        state.tab = isCollector ? 'capture' : 'sets';
+        render();
+        showToast(`Collection session started (${collectorId} • ${deviceId}).`, 'pass');
 
-      if (createFirst) {
-        openShootingGuideModal({
-          bucketCode: collectionBucket,
-          lightingCode: lightingCategory,
-          setFolderName: firstSet ? computeSetFolderName(firstSet) : ''
-        });
+        if (!isCollector && createFirst) {
+          openShootingGuideModal({
+            bucketCode: collectionBucket,
+            lightingCode: lightingCategory,
+            setFolderName: firstSet ? computeSetFolderName(firstSet) : ''
+          });
+        }
+      } catch (err) {
+        done();
+        showToast(err.message, 'danger');
       }
     });
   };
@@ -6533,6 +9233,7 @@ function openEndSessionModal() {
     return;
   }
 
+  const isAdmin = getRole() === 'admin';
   const sessionSetIds = new Set(active.setIds || []);
   const sessionSets = state.sets.filter((s) => sessionSetIds.has(s.setId));
   const sessionImages = state.images.filter((i) => sessionSetIds.has(i.setId) && !isImageSuperseded(i));
@@ -6543,11 +9244,12 @@ function openEndSessionModal() {
   const elapsed = formatSessionElapsed(active.startedAt);
   const supaCfg = state.meta?.supabaseConfig || {};
   const hasSupa = Boolean(supaCfg.url && supaCfg.anonKey);
+  const canSaveOfflineBtn = isAdmin || !hasSupa || !navigator.onLine;
 
   openModal(`
     <div class="section-header">
       <div>
-        <h2 class="section-title">End Collection Session &amp; Submit for QA</h2>
+        <h2 class="section-title">${isAdmin ? 'End Collection Session &amp; Submit for QA' : 'Finish Capture Session &amp; Sync'}</h2>
         <p class="section-subtitle">${esc(active.collectorId)} • ${esc(active.deviceId)} • Started ${esc(formatShortDate(active.startedAt))}</p>
       </div>
       <button id="btn-close-modal" class="btn btn-ghost btn-sm" type="button">Close</button>
@@ -6573,35 +9275,39 @@ function openEndSessionModal() {
     </div>
 
     <div style="margin-top: 12px; padding: 11px 12px; border-radius: 11px; background: ${hasSupa && navigator.onLine ? 'var(--accent-soft)' : 'var(--warn-soft)'}; color: ${hasSupa && navigator.onLine ? '#1E3A8A' : '#92400E'}; font-size: 0.8rem;">
-      <strong>Automatic QA Review Upload:</strong>
-      Ending this session marks session images as <span class="mono">Awaiting QA</span> and uploads Set metadata, raw originals (<span class="mono">aces-originals</span>), and ${sessionConsents.length} consent form(s) (<span class="mono">aces-consents</span>) to Supabase${hasSupa ? (navigator.onLine ? '.' : ' (offline right now — will queue and auto-retry when back online).') : ' (configure Supabase first or end locally and sync later).'}
+      <strong>${isAdmin ? 'Automatic QA Review Upload:' : 'Cloud QA Sync:'}</strong>
+      Ending this session marks session images as <span class="mono">Awaiting QA</span> and uploads Set metadata, untouched originals, and ${sessionConsents.length} consent form(s)${hasSupa ? (navigator.onLine ? ' to cloud review.' : ' (offline right now — will queue and auto-retry when back online).') : ' (cloud sync not configured — will save locally until synced).' }
     </div>
 
     <div class="stack-sm" style="margin-top: 14px;">
-      <div class="row-gap">
-        <button id="btn-end-open-supa" class="btn btn-secondary btn-sm" type="button">Supabase Settings</button>
-        <button id="btn-end-open-export" class="btn btn-secondary btn-sm" type="button">Delivery &amp; Backups</button>
-      </div>
+      ${isAdmin ? `
+        <div class="row-gap">
+          <button id="btn-end-open-supa" class="btn btn-secondary btn-sm" type="button">Supabase Settings</button>
+          <button id="btn-end-open-export" class="btn btn-secondary btn-sm" type="button">Delivery &amp; Backups</button>
+        </div>
+      ` : ''}
       <div class="row-gap" style="justify-content: flex-end; margin-top: 10px; padding-top: 10px; border-top: 1px solid var(--border);">
         <button id="btn-keep-session" class="btn btn-secondary" type="button">Keep Running</button>
-        <button id="btn-finish-session" class="btn btn-secondary" type="button">End Locally Only</button>
-        <button id="btn-finish-upload-session" class="btn btn-primary" type="button">Finish &amp; Upload for QA Review</button>
+        ${canSaveOfflineBtn ? `<button id="btn-finish-session" class="btn btn-secondary" type="button">${isAdmin ? 'End Locally Only' : 'Save Offline Only'}</button>` : ''}
+        <button id="btn-finish-upload-session" class="btn btn-primary" type="button">${isAdmin ? 'Finish &amp; Upload for QA Review' : 'Finish Session &amp; Sync'}</button>
       </div>
     </div>
   `);
 
   document.getElementById('btn-close-modal')?.addEventListener('click', closeModal);
   document.getElementById('btn-keep-session')?.addEventListener('click', closeModal);
-  document.getElementById('btn-end-open-supa')?.addEventListener('click', () => {
-    closeModal();
-    state.exportSubTab = 'supabase';
-    setActiveTab('devices-export');
-  });
-  document.getElementById('btn-end-open-export')?.addEventListener('click', () => {
-    closeModal();
-    state.exportSubTab = 'delivery';
-    setActiveTab('devices-export');
-  });
+  if (isAdmin) {
+    document.getElementById('btn-end-open-supa')?.addEventListener('click', () => {
+      closeModal();
+      state.exportSubTab = 'supabase';
+      setActiveTab('devices-export');
+    });
+    document.getElementById('btn-end-open-export')?.addEventListener('click', () => {
+      closeModal();
+      state.exportSubTab = 'delivery';
+      setActiveTab('devices-export');
+    });
+  }
 
   const archiveSessionLocally = async (initialUploadStatus = 'Local Only') => {
     const endedAt = new Date().toISOString();
@@ -6623,23 +9329,27 @@ function openEndSessionModal() {
     return record;
   };
 
-  document.getElementById('btn-finish-session')?.addEventListener('click', async () => {
-    await archiveSessionLocally('Local Only');
-    closeModal();
-    showToast(`Session closed locally (${sessionSets.length} Sets, ${sessionImages.length} photos).`, 'info');
-    setActiveTab('dashboard');
+  const finishOfflineBtn = document.getElementById('btn-finish-session');
+  finishOfflineBtn?.addEventListener('click', async () => {
+    const done = setButtonLoading(finishOfflineBtn, 'Closing…');
+    try {
+      await archiveSessionLocally('Local Only');
+      closeModal();
+      showToast(`Session closed locally (${sessionSets.length} Sets, ${sessionImages.length} photos).`, 'info');
+      setActiveTab(isAdmin ? 'dashboard' : 'capture');
+    } catch (err) {
+      done();
+      showToast(err.message, 'danger');
+    }
   });
 
-  document.getElementById('btn-finish-upload-session')?.addEventListener('click', async (e) => {
-    const btn = e.currentTarget;
-    if (btn) {
-      btn.disabled = true;
-      btn.textContent = 'Uploading for QA…';
-    }
+  const finishUploadBtn = document.getElementById('btn-finish-upload-session');
+  finishUploadBtn?.addEventListener('click', async () => {
+    const done = setButtonLoading(finishUploadBtn, isAdmin ? 'Uploading for QA…' : 'Syncing Session…');
     state.uploadingSession = true;
     try {
       const record = await archiveSessionLocally('Uploading…');
-      const uploadRes = await syncSessionUploadState(record, { uploadOriginals: true });
+      const uploadRes = await syncSessionUploadState(record, { uploadOriginals: true, showGlobalProgress: true });
       closeModal();
       if (uploadRes.ok) {
         showToast(
@@ -6654,9 +9364,10 @@ function openEndSessionModal() {
           5000
         );
       }
-      setActiveTab('dashboard');
+      setActiveTab(isAdmin ? 'dashboard' : 'capture');
     } finally {
       state.uploadingSession = false;
+      done();
     }
   });
 }
@@ -6671,10 +9382,6 @@ async function init() {
     }).catch(() => {});
   }
 
-  document.querySelectorAll('.nav-item').forEach((btn) => {
-    btn.addEventListener('click', () => setActiveTab(btn.dataset.tab));
-  });
-
   document.getElementById('btn-dismiss-preflight')?.addEventListener('click', async () => {
     await db.setMetaKey('preflightDismissed', true);
     await refreshData();
@@ -6682,14 +9389,30 @@ async function init() {
   });
 
   headerSessionBtn?.addEventListener('click', () => {
-    if (state.meta?.activeSession) openEndSessionModal();
-    else openStartSessionModal();
+    if (state.meta?.activeSession) {
+      if (state.tab !== 'capture') setActiveTab('capture');
+      else openEndSessionModal();
+    } else {
+      setActiveTab('capture');
+    }
   });
   document.getElementById('btn-open-guide')?.addEventListener('click', () => openShootingGuideModal());
   document.getElementById('btn-open-settings')?.addEventListener('click', openSettingsModal);
   document.getElementById('btn-admin-auth')?.addEventListener('click', () => {
-    if (state.adminAuth?.authenticated) openAdminAccountModal();
+    if (isAdminUser(state.adminAuth)) openAdminAccountModal();
+    else if (isEmployeeUser(state.adminAuth)) openEmployeeAccountModal();
     else openAdminLoginModal();
+  });
+  adminPreviewToggleBtn?.addEventListener('click', () => {
+    state.adminPreviewAsCollector = true;
+    state.activeSetId = null;
+    setActiveTab('capture');
+    showToast('Switched to Employee View preview.', 'info', 2500);
+  });
+  document.getElementById('btn-exit-collector-preview')?.addEventListener('click', () => {
+    state.adminPreviewAsCollector = false;
+    state.activeSetId = null;
+    setActiveTab('dashboard');
   });
   offlineBtn?.addEventListener('click', openOfflineDiagnosticsModal);
 
@@ -6699,19 +9422,26 @@ async function init() {
 
   window.addEventListener('online', () => {
     refreshOfflineStatus();
-    retryPendingQaUploads({ silent: true });
-    hydrateMissingRemoteThumbnails(state.images);
+    if (isWorkspaceAuthenticated(state.adminAuth)) {
+      retryPendingQaUploads({ silent: true });
+      hydrateMissingRemoteThumbnails(state.images);
+    }
   });
   window.addEventListener('offline', refreshOfflineStatus);
 
   await refreshData();
+  if (state.meta?.defaultDeviceId && state.devices.some((d) => d.deviceId === state.meta.defaultDeviceId)) {
+    state.newSetDraft.deviceId = state.meta.defaultDeviceId;
+  }
 
-  // Always check Vercel /api/config for public Supabase defaults and Gemini server readiness
+  // Always check Vercel /api/config for public Supabase defaults and Gemini/workspace readiness
   const curSupa = state.meta?.supabaseConfig || {};
   const pub = await fetchPublicVercelConfig();
   if (pub) {
     state.geminiServerEnabled = Boolean(pub.geminiEnabled);
     state.geminiModel = pub.geminiModel || 'gemini-3.5-flash-lite';
+    state.workspaceDomain = pub.workspaceDomain || WORKSPACE_DOMAIN;
+    state.workspacePasswordRequired = Boolean(pub.workspacePasswordRequired);
     if ((!curSupa.url || !curSupa.anonKey) && pub.url && pub.anonKey) {
       await db.setMetaKey('supabaseConfig', { ...curSupa, url: pub.url, anonKey: pub.anonKey });
       await refreshData();
@@ -6719,13 +9449,24 @@ async function init() {
   }
 
   state.adminAuth = await checkAdminSession();
+  if (isEmployeeUser(state.adminAuth)) {
+    const resolvedName = state.adminAuth.displayName || deriveDisplayNameFromEmail(state.adminAuth.email);
+    if (state.meta?.activeCollectorEmail !== state.adminAuth.email) {
+      await db.setMetaKey('activeCollectorEmail', state.adminAuth.email);
+    }
+    if (!state.meta?.activeCollectorId || state.meta.activeCollectorId === 'Collector-1') {
+      await db.setMetaKey('activeCollectorId', resolvedName);
+    }
+    await refreshData();
+  }
+  state.tab = getEffectiveRole(state.adminAuth, state.adminPreviewAsCollector) === 'admin' ? 'dashboard' : 'capture';
   updateAdminHeaderUi();
 
   await refreshOfflineStatus();
   render();
 
-  if (navigator.onLine) {
-    if (state.adminAuth?.authenticated) {
+  if (navigator.onLine && isWorkspaceAuthenticated(state.adminAuth)) {
+    if (isAdminUser(state.adminAuth)) {
       pullFromSupabaseAndHydrate({ silent: true });
     } else {
       hydrateMissingRemoteThumbnails(state.images);

@@ -11,6 +11,8 @@ export async function fetchPublicVercelConfig() {
         anonKey: data.supabaseAnonKey ? String(data.supabaseAnonKey) : '',
         geminiEnabled: Boolean(data.geminiEnabled),
         geminiModel: data.geminiModel || 'gemini-3.5-flash-lite',
+        workspaceDomain: data.workspaceDomain || 'acesintelligence.xyz',
+        workspacePasswordRequired: Boolean(data.workspacePasswordRequired),
         source: 'vercel-env'
       };
     }
@@ -163,11 +165,22 @@ export async function pushWorkspaceToSupabase({
   uploadConsents = false,
   onlySetIds = null,
   strictStorage = false,
-  includeWorkspaceMeta = true
+  includeWorkspaceMeta = true,
+  onProgress = null
 }) {
   const baseUrl = String(url || '').trim().replace(/\/+$/, '');
   const key = String(anonKey || '').trim();
   if (!baseUrl || !key) throw new Error('Supabase URL and Anon Key are required.');
+
+  const emitProgress = (payload) => {
+    if (typeof onProgress === 'function') {
+      try {
+        onProgress(payload);
+      } catch {
+        // Never allow UI progress handler errors to break sync
+      }
+    }
+  };
 
   const scopedSetIds = onlySetIds && (Array.isArray(onlySetIds) ? onlySetIds.length > 0 : onlySetIds.size > 0)
     ? new Set(onlySetIds)
@@ -183,6 +196,21 @@ export async function pushWorkspaceToSupabase({
     ? consents.filter((c) => scopedSetIds.has(c.setId) || (Array.isArray(c.setIds) && c.setIds.some((sid) => scopedSetIds.has(sid))))
     : consents;
 
+  const origCandidates = uploadOriginals && rawBuffersByImageId && rawBuffersByImageId.size > 0
+    ? targetImages.filter((img) => Boolean(rawBuffersByImageId.get(img.id)))
+    : [];
+  const thumbCandidates = uploadOriginals && uploadThumbnails && thumbnailsByImageId && thumbnailsByImageId.size > 0
+    ? targetImages.filter((img) => {
+        const b = dataUrlToUint8Array(thumbnailsByImageId.get(img.id));
+        return Boolean(b && b.byteLength > 0);
+      })
+    : [];
+  const consentCandidates = (uploadConsents || uploadOriginals)
+    ? targetConsents.filter((c) => Boolean(c?.pngBuffer && c.pngBuffer.byteLength))
+    : [];
+  const totalSteps = origCandidates.length + thumbCandidates.length + consentCandidates.length + 1;
+  let completedSteps = 0;
+
   let storageUploaded = 0;
   let consentStorageUploaded = 0;
   const storagePathsByImageId = {};
@@ -190,10 +218,21 @@ export async function pushWorkspaceToSupabase({
   const consentPathsById = {};
   const storageErrors = [];
 
-  if (uploadOriginals && rawBuffersByImageId && rawBuffersByImageId.size > 0) {
-    for (const img of targetImages) {
+  if (origCandidates.length > 0) {
+    let idx = 0;
+    for (const img of origCandidates) {
+      idx++;
       const buf = rawBuffersByImageId.get(img.id);
       if (!buf) continue;
+      const label = img.deliveryFileName || img.originalFileName || img.id;
+      emitProgress({
+        phase: 'originals',
+        current: completedSteps,
+        total: totalSteps,
+        phaseCurrent: idx,
+        phaseTotal: origCandidates.length,
+        label
+      });
       const objectPath = buildOriginalStoragePath(workspaceId, img);
       const upRes = await fetch(`${baseUrl}/storage/v1/object/aces-originals/${encodeStoragePath(objectPath)}`, {
         method: 'POST',
@@ -211,14 +250,34 @@ export async function pushWorkspaceToSupabase({
       } else {
         storageErrors.push({ type: 'original', id: img.id, status: upRes.status, path: objectPath });
       }
+      completedSteps++;
+      emitProgress({
+        phase: 'originals',
+        current: completedSteps,
+        total: totalSteps,
+        phaseCurrent: idx,
+        phaseTotal: origCandidates.length,
+        label
+      });
     }
   }
 
-  if (uploadOriginals && uploadThumbnails && thumbnailsByImageId && thumbnailsByImageId.size > 0) {
-    for (const img of targetImages) {
+  if (thumbCandidates.length > 0) {
+    let idx = 0;
+    for (const img of thumbCandidates) {
+      idx++;
       const thumbDataUrl = thumbnailsByImageId.get(img.id);
       const thumbBytes = dataUrlToUint8Array(thumbDataUrl);
       if (!thumbBytes || thumbBytes.byteLength === 0) continue;
+      const label = img.deliveryFileName || img.originalFileName || img.id;
+      emitProgress({
+        phase: 'thumbnails',
+        current: completedSteps,
+        total: totalSteps,
+        phaseCurrent: idx,
+        phaseTotal: thumbCandidates.length,
+        label
+      });
       const tPath = buildThumbStoragePath(workspaceId, img);
       try {
         const tRes = await fetch(`${baseUrl}/storage/v1/object/aces-originals/${encodeStoragePath(tPath)}`, {
@@ -237,13 +296,33 @@ export async function pushWorkspaceToSupabase({
       } catch {
         // Non-fatal: full original upload still enables thumbnail generation
       }
+      completedSteps++;
+      emitProgress({
+        phase: 'thumbnails',
+        current: completedSteps,
+        total: totalSteps,
+        phaseCurrent: idx,
+        phaseTotal: thumbCandidates.length,
+        label
+      });
     }
   }
 
-  if (uploadConsents || uploadOriginals) {
-    for (const c of targetConsents) {
+  if (consentCandidates.length > 0) {
+    let idx = 0;
+    for (const c of consentCandidates) {
+      idx++;
       const pngBuf = c?.pngBuffer;
       if (!pngBuf || !pngBuf.byteLength) continue;
+      const label = c.participantId || c.id;
+      emitProgress({
+        phase: 'consents',
+        current: completedSteps,
+        total: totalSteps,
+        phaseCurrent: idx,
+        phaseTotal: consentCandidates.length,
+        label
+      });
       const safeParticipant = String(c.participantId || 'participant').replace(/[\\/]+/g, '_');
       const cPath = `${workspaceId}/consents/${c.id}_${safeParticipant}.png`;
       const bodyBytes = pngBuf instanceof Uint8Array ? pngBuf : new Uint8Array(pngBuf);
@@ -263,12 +342,30 @@ export async function pushWorkspaceToSupabase({
       } else {
         storageErrors.push({ type: 'consent', id: c.id, status: upRes.status, path: cPath });
       }
+      completedSteps++;
+      emitProgress({
+        phase: 'consents',
+        current: completedSteps,
+        total: totalSteps,
+        phaseCurrent: idx,
+        phaseTotal: consentCandidates.length,
+        label
+      });
     }
   }
 
   if (strictStorage && storageErrors.length > 0) {
     throw new Error(`Storage upload failed for ${storageErrors.length} file(s) (HTTP ${storageErrors[0].status}).`);
   }
+
+  emitProgress({
+    phase: 'metadata',
+    current: completedSteps,
+    total: totalSteps,
+    phaseCurrent: 1,
+    phaseTotal: 1,
+    label: `Syncing ${targetSets.length} Set(s) & ${targetImages.length} record(s)`
+  });
 
   if (includeWorkspaceMeta) {
     const hist = Array.isArray(sessionHistory)

@@ -19,26 +19,38 @@
   <script src="./js/aces-logo.js" defer></script>
 </head>
 <body>
-  <header class="app-header">
+  <header id="app-header" class="app-header">
     <div class="app-header-inner">
       <div class="brand">
-        <aces-logo class="header-logo" size="44" animate="none" wordmark="hide" label="ACES Intelligence"></aces-logo>
+        <aces-logo id="header-aces-logo" class="header-logo" size="42" animate="none" wordmark="hide" label="ACES Intelligence"></aces-logo>
         <div>
-          <h1 class="brand-title">ACES Blur<span class="hide-xs"> Collector</span></h1>
-          <p class="brand-sub">ACES Intelligence</p>
+          <div class="row-gap" style="gap:6px; align-items:center;">
+            <h1 class="brand-title">ACES Blur<span class="hide-xs"> Collector</span></h1>
+            <span id="role-badge" class="badge badge-info">Collector</span>
+          </div>
+          <p id="brand-sub" class="brand-sub">ACES Intelligence</p>
         </div>
       </div>
-      <div class="header-actions">
+      <div id="header-actions" class="header-actions">
         <button id="btn-offline-status" class="status-pill-btn badge-warn" type="button" title="Inspect offline & origin capabilities">
           Checking...
         </button>
-        <button id="btn-header-session" class="btn btn-primary btn-sm" type="button">Start Set</button>
-        <button id="btn-open-guide" class="btn btn-secondary btn-sm hide-xs" type="button">Photo Guide</button>
-        <button id="btn-admin-auth" class="btn btn-secondary btn-sm" type="button">Admin Login</button>
-        <button id="btn-open-settings" class="btn btn-secondary btn-sm" type="button">Settings</button>
+        <button id="btn-header-session" class="btn btn-primary btn-sm" type="button" hidden>Session</button>
+        <button id="btn-open-guide" class="btn btn-secondary btn-sm hide-xs" type="button">Guide</button>
+        <button id="btn-admin-preview-toggle" class="btn btn-secondary btn-sm" type="button" hidden>Collector View</button>
+        <button id="btn-open-settings" class="btn btn-secondary btn-sm" type="button">Profile</button>
+        <button id="btn-admin-auth" class="btn btn-ghost btn-sm" type="button">Admin</button>
       </div>
     </div>
   </header>
+
+  <div id="admin-preview-banner" class="admin-preview-banner" hidden>
+    <span><strong>Admin Preview:</strong> Viewing simplified Collector Workflow.</span>
+    <button id="btn-exit-collector-preview" class="btn btn-primary btn-sm" type="button">Return to Admin Console</button>
+  </div>
+
+  <div id="global-loading-host" class="loading-host" hidden aria-live="polite"></div>
+  <div id="ai-loading-host" class="loading-host" hidden aria-live="polite"></div>
 
   <main class="app-container">
     <section id="preflight-banner" class="preflight-banner" hidden aria-label="iOS Camera & Photo Import Pre-Flight Reminder">
@@ -54,45 +66,27 @@
       <button id="btn-dismiss-preflight" class="btn btn-secondary btn-sm" type="button">Dismiss</button>
     </section>
 
-    <div id="view-root"></div>
+    <div id="view-root">
+      <div class="card boot-loading-card" role="status" aria-live="polite">
+        <span class="spinner spinner-lg" aria-hidden="true"></span>
+        <div>
+          <div style="font-weight:700; font-size:0.98rem;">Loading ACES Blur Collector…</div>
+          <div style="font-size:0.8rem; color:var(--ink-muted); margin-top:2px;">Preparing local photo vault, session state &amp; AI readiness</div>
+        </div>
+      </div>
+    </div>
   </main>
 
-  <nav class="bottom-nav" aria-label="Primary Navigation">
-    <div class="bottom-nav-inner">
-      <button class="nav-item active" type="button" data-tab="dashboard">
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-          <rect x="3" y="3" width="7" height="9" rx="1"/>
-          <rect x="14" y="3" width="7" height="5" rx="1"/>
-          <rect x="14" y="12" width="7" height="9" rx="1"/>
-          <rect x="3" y="16" width="7" height="5" rx="1"/>
-        </svg>
-        <span>Dashboard</span>
+  <nav id="bottom-nav" class="bottom-nav" aria-label="Primary Navigation">
+    <div id="bottom-nav-inner" class="bottom-nav-inner bottom-nav-cols-3">
+      <button class="nav-item active" type="button" data-tab="capture">
+        <span>Capture</span>
       </button>
       <button class="nav-item" type="button" data-tab="sets">
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-          <path d="M3 7a2 2 0 0 1 2-2h5l2 2h7a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/>
-        </svg>
-        <span>Sets</span>
+        <span>My Sets</span>
       </button>
-      <button class="nav-item" type="button" data-tab="new-set">
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-          <circle cx="12" cy="12" r="9"/>
-          <path d="M12 8v8M8 12h8"/>
-        </svg>
-        <span>New Set</span>
-      </button>
-      <button class="nav-item" type="button" data-tab="quotas">
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-          <path d="M4 20V10M10 20V4M16 20v-7M22 20H2"/>
-        </svg>
-        <span>Quotas</span>
-      </button>
-      <button class="nav-item" type="button" data-tab="devices-export">
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-          <rect x="6" y="2" width="12" height="20" rx="2"/>
-          <path d="M12 18h.01"/>
-        </svg>
-        <span>Export</span>
+      <button class="nav-item" type="button" data-tab="guide">
+        <span>Guide &amp; Phone</span>
       </button>
     </div>
   </nav>

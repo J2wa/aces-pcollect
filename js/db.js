@@ -312,7 +312,11 @@ export async function createSet({
   deviceId,
   notes = '',
   allocationId = null,
-  saveAsDraftIfExhausted = true
+  saveAsDraftIfExhausted = true,
+  createdByEmail = null,
+  createdByName = null,
+  deviceLabel = '',
+  submittedFromClient = ''
 }) {
   const db = await initDb();
   const tx = db.transaction(['meta', 'sets', 'allocations'], 'readwrite');
@@ -381,6 +385,10 @@ export async function createSet({
     deviceId,
     notes: notes.trim(),
     allocationId: matchingAlloc?.id || null,
+    ...(createdByEmail ? { createdByEmail: String(createdByEmail).trim().toLowerCase() } : {}),
+    ...(createdByName ? { createdByName: String(createdByName).trim() } : {}),
+    ...(deviceLabel ? { deviceLabel: String(deviceLabel).trim() } : {}),
+    ...(submittedFromClient ? { submittedFromClient: String(submittedFromClient).trim() } : {}),
     revision: 1,
     createdAt: nowIso,
     updatedAt: nowIso

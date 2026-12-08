@@ -192,7 +192,12 @@ export function validateAndNormalizeAiResult(rawResult, setContext = {}, _exifSu
   };
 }
 
-export function applyAiResultToImageRecord(set, img, aiPayload, { overwriteManual = true, model = 'gemini-3.5-flash-lite' } = {}) {
+export function applyAiResultToImageRecord(
+  set,
+  img,
+  aiPayload,
+  { overwriteManual = true, model = 'gemini-3.5-flash-lite', preserveUserSlotTag = false } = {}
+) {
   if (!img) throw new Error('Image record required.');
   const rawAnalysis = aiPayload?.analysis || aiPayload;
   const normalized = validateAndNormalizeAiResult(rawAnalysis, set || {}, img.exif || {});
@@ -219,15 +224,34 @@ export function applyAiResultToImageRecord(set, img, aiPayload, { overwriteManua
     : null;
 
   const shouldApplyFields = overwriteManual || !img.aiAnalysis;
+  const userSlot = preserveUserSlotTag && img.userChosenSlotType ? img.userChosenSlotType : null;
+  const slotDiffers = Boolean(
+    userSlot && (
+      userSlot !== normalized.imageType ||
+      (userSlot === 'Sharp' && (normalized.tf !== 'T' || normalized.imageType !== 'Sharp'))
+    )
+  );
 
   const patch = shouldApplyFields ? {
-    tf: normalized.tf,
-    imageType: normalized.imageType,
-    bokehStrength: normalized.imageType === 'Bokeh' ? normalized.bokehStrength : null,
-    bokehSource: normalized.imageType === 'Bokeh' ? normalized.bokehSource : null,
-    blurSeverity: normalized.blurSeverity,
-    blurExtent: normalized.blurExtent,
-    zoomUsedAtCapture: normalized.zoomUsedAtCapture,
+    ...(slotDiffers
+      ? {
+          tf: img.tf,
+          imageType: img.imageType,
+          bokehStrength: img.imageType === 'Bokeh' ? (img.bokehStrength ?? null) : null,
+          bokehSource: img.imageType === 'Bokeh' ? (img.bokehSource ?? null) : null,
+          blurSeverity: img.blurSeverity,
+          blurExtent: img.blurExtent,
+          zoomUsedAtCapture: Boolean(img.zoomUsedAtCapture)
+        }
+      : {
+          tf: normalized.tf,
+          imageType: normalized.imageType,
+          bokehStrength: normalized.imageType === 'Bokeh' ? normalized.bokehStrength : null,
+          bokehSource: normalized.imageType === 'Bokeh' ? normalized.bokehSource : null,
+          blurSeverity: normalized.blurSeverity,
+          blurExtent: normalized.blurExtent,
+          zoomUsedAtCapture: normalized.zoomUsedAtCapture
+        }),
     overrideBucket: nextOverrideBucket,
     overrideSubject: nextOverrideSubject,
     overrideLighting: nextOverrideLighting,
@@ -246,12 +270,14 @@ export function applyAiResultToImageRecord(set, img, aiPayload, { overwriteManua
     byteLength: img.byteLength,
     exif: img.exif,
     originalFileName: img.originalFileName,
+    aiSuggestionDiffers: slotDiffers,
     aiAnalysis: {
       provider: 'gemini',
       model: usedModel,
       analyzedAt,
       ...normalized,
-      appliedToImage: shouldApplyFields
+      aiSuggestionDiffers: slotDiffers,
+      appliedToImage: shouldApplyFields && !slotDiffers
     }
   };
 

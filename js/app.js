@@ -22,6 +22,11 @@ import {
   logoutAdmin
 } from './admin-auth-client.js';
 import {
+  buildCuratedRecords,
+  imageNeedsCurationAi,
+  planBatchCuration
+} from './batch-curator.js';
+import {
   COLLECTOR_WORKFLOW_STEPS,
   computeCollectorWorkflowState
 } from './collector-workflow.js';
@@ -71,6 +76,7 @@ import { computeQuotaMetrics } from './quotas.js';
 import { buildShootingGuideHtml } from './shooting-guide.js';
 import {
   buildOriginalStoragePath,
+  deleteImagesFromSupabase,
   downloadConsentPngFromSupabaseStorage,
   downloadOriginalFromSupabaseStorage,
   fetchPublicVercelConfig,
@@ -468,6 +474,102 @@ async function syncSessionUploadState(sessionRecord, { uploadOriginals = true } 
   }
 }
 
+async function permanentlyDeleteImages(imagesToDelete = [], { syncCloud = true } = {}) {
+  const list = (imagesToDelete || []).filter((i) => i?.id);
+  if (list.length === 0) return { localDeleted: 0, cloudDeleted: 0, queued: 0 };
+
+  const ids = list.map((i) => i.id);
+  await db.deleteImagesBatch(ids);
+  for (const id of ids) {
+    state.thumbnails.delete(id);
+    state.cloudThumbLoading.delete(id);
+    state.cloudThumbFailed.delete(id);
+  }
+
+  let cloudDeleted = 0;
+  let queued = 0;
+  const supaCfg = state.meta?.supabaseConfig || {};
+  const descriptors = list.map((img) => ({
+    id: img.id,
+    setId: img.setId || '',
+    storagePath: img.storagePath || null,
+    thumbStoragePath: img.thumbStoragePath || null,
+    originalFileName: img.originalFileName || '',
+    deletedAt: new Date().toISOString()
+  }));
+
+  if (syncCloud && supaCfg.url && supaCfg.anonKey) {
+    const existingPending = Array.isArray(state.meta?.pendingCloudDeleteImages)
+      ? state.meta.pendingCloudDeleteImages
+      : [];
+    const byId = new Map(existingPending.map((d) => [typeof d === 'string' ? d : d.id, d]));
+
+    if (typeof navigator !== 'undefined' && !navigator.onLine) {
+      for (const desc of descriptors) byId.set(desc.id, desc);
+      await db.setMetaKey('pendingCloudDeleteImages', Array.from(byId.values()));
+      queued = descriptors.length;
+    } else {
+      try {
+        const delRes = await deleteImagesFromSupabase({
+          url: supaCfg.url,
+          anonKey: supaCfg.anonKey,
+          workspaceId: supaCfg.workspaceId || 'default',
+          images: descriptors
+        });
+        cloudDeleted = delRes.deletedIds.length;
+        for (const did of delRes.deletedIds) byId.delete(did);
+        for (const fid of delRes.failedIds) {
+          const d = descriptors.find((x) => x.id === fid);
+          if (d) byId.set(fid, d);
+        }
+        await db.setMetaKey('pendingCloudDeleteImages', Array.from(byId.values()));
+        queued = delRes.failedIds.length;
+      } catch {
+        for (const desc of descriptors) byId.set(desc.id, desc);
+        await db.setMetaKey('pendingCloudDeleteImages', Array.from(byId.values()));
+        queued = descriptors.length;
+      }
+    }
+  }
+
+  await refreshData();
+  return { localDeleted: ids.length, cloudDeleted, queued };
+}
+
+async function syncCuratedSetMetadataToCloud(curatedSet, curatedImages = []) {
+  const supaCfg = state.meta?.supabaseConfig || {};
+  if (!supaCfg.url || !supaCfg.anonKey) return false;
+  if (typeof navigator !== 'undefined' && !navigator.onLine) return false;
+  const shouldSync =
+    curatedSet?.submissionStatus === 'Submitted for QA' ||
+    curatedImages.some((i) => Boolean(i.storagePath)) ||
+    Boolean(state.adminAuth?.authenticated);
+  if (!shouldSync) return false;
+
+  try {
+    await pushWorkspaceToSupabase({
+      url: supaCfg.url,
+      anonKey: supaCfg.anonKey,
+      workspaceId: supaCfg.workspaceId || 'default',
+      campaign: state.meta?.campaign,
+      governance: state.meta?.governance,
+      meta: state.meta,
+      devices: state.devices,
+      allocations: state.allocations,
+      sets: curatedSet ? [curatedSet] : [],
+      images: curatedImages,
+      consents: [],
+      sessionHistory: state.meta?.sessionHistory || [],
+      uploadOriginals: false,
+      onlySetIds: curatedSet ? [curatedSet.setId] : undefined,
+      includeWorkspaceMeta: false
+    });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 async function retryPendingQaUploads({ silent = false } = {}) {
   if (qaRetryInFlight) return;
   const pendingSessions = Array.isArray(state.meta?.pendingQaUploadSessionIds)
@@ -476,13 +578,38 @@ async function retryPendingQaUploads({ silent = false } = {}) {
   const pendingSets = Array.isArray(state.meta?.pendingQaUploadSetIds)
     ? [...state.meta.pendingQaUploadSetIds]
     : [];
+  const pendingDeletes = Array.isArray(state.meta?.pendingCloudDeleteImages)
+    ? [...state.meta.pendingCloudDeleteImages]
+    : [];
   const supaCfg = state.meta?.supabaseConfig || {};
-  if ((pendingSessions.length === 0 && pendingSets.length === 0) || !supaCfg.url || !supaCfg.anonKey) return;
+  if ((pendingSessions.length === 0 && pendingSets.length === 0 && pendingDeletes.length === 0) || !supaCfg.url || !supaCfg.anonKey) return;
   if (typeof navigator !== 'undefined' && !navigator.onLine) return;
 
   qaRetryInFlight = true;
   let uploadedCount = 0;
+  let deletedCount = 0;
   try {
+    if (pendingDeletes.length > 0) {
+      try {
+        const delDescs = pendingDeletes.map((d) => (typeof d === 'string' ? { id: d } : d));
+        const delRes = await deleteImagesFromSupabase({
+          url: supaCfg.url,
+          anonKey: supaCfg.anonKey,
+          workspaceId: supaCfg.workspaceId || 'default',
+          images: delDescs
+        });
+        if (delRes.deletedIds.length > 0) {
+          deletedCount = delRes.deletedIds.length;
+          const deletedSet = new Set(delRes.deletedIds);
+          const remaining = delDescs.filter((d) => !deletedSet.has(d.id));
+          await db.setMetaKey('pendingCloudDeleteImages', remaining);
+          await refreshData();
+        }
+      } catch {
+        // Keep tombstones queued for next online attempt
+      }
+    }
+
     const historyById = new Map((state.meta?.sessionHistory || []).map((s) => [s.id, s]));
     for (const sid of pendingSessions) {
       const sess = historyById.get(sid);
@@ -500,10 +627,13 @@ async function retryPendingQaUploads({ silent = false } = {}) {
       const res = await submitSetForQa(setId, { silent: true });
       if (res.ok) uploadedCount++;
     }
-    if (uploadedCount > 0) {
-      showToast(`Auto-uploaded ${uploadedCount} queued item(s) to Supabase for QA Review.`, 'pass', 4500);
+    if (uploadedCount > 0 || deletedCount > 0) {
+      const msgParts = [];
+      if (uploadedCount > 0) msgParts.push(`uploaded ${uploadedCount} queued item(s)`);
+      if (deletedCount > 0) msgParts.push(`synced ${deletedCount} permanent deletion(s)`);
+      showToast(`Cloud sync complete: ${msgParts.join(' and ')}.`, 'pass', 4500);
       render();
-    } else if (!silent) {
+    } else if (!silent && (pendingSessions.length > 0 || pendingSets.length > 0)) {
       showToast('Queued QA uploads still waiting — check Supabase or network status.', 'warn');
     }
   } finally {
@@ -645,6 +775,27 @@ async function pullFromSupabaseAndHydrate({ silent = false } = {}) {
     return null;
   }
   try {
+    const pendingDeletes = Array.isArray(state.meta?.pendingCloudDeleteImages)
+      ? [...state.meta.pendingCloudDeleteImages]
+      : [];
+    if (pendingDeletes.length > 0 && (typeof navigator === 'undefined' || navigator.onLine)) {
+      try {
+        const delDescs = pendingDeletes.map((d) => (typeof d === 'string' ? { id: d } : d));
+        const delRes = await deleteImagesFromSupabase({
+          url: c.url,
+          anonKey: c.anonKey,
+          workspaceId: c.workspaceId || 'default',
+          images: delDescs
+        });
+        if (delRes.deletedIds.length > 0) {
+          const deletedSet = new Set(delRes.deletedIds);
+          await db.setMetaKey('pendingCloudDeleteImages', delDescs.filter((d) => !deletedSet.has(d.id)));
+          await refreshData();
+        }
+      } catch {
+        // db.applySupabasePull still filters out any pendingCloudDeleteImages tombstones locally
+      }
+    }
     const pulled = await pullWorkspaceFromSupabase({
       url: c.url,
       anonKey: c.anonKey,
@@ -1173,6 +1324,521 @@ async function runGeminiCheckBatch(items, { label = 'Batch' } = {}) {
   }
 }
 
+async function ensureBatchAiAnalyzed(set, setImages) {
+  const activeJpgs = (setImages || []).filter(
+    (img) =>
+      !isImageSuperseded(img) &&
+      !img.isTestFixture &&
+      (img.exif?.format === 'JPEG' || (!img.exif?.format && /\.(jpe?g)$/i.test(img.originalFileName || ''))) &&
+      imageNeedsCurationAi(img)
+  );
+  if (activeJpgs.length > 0 && state.geminiServerEnabled && (typeof navigator === 'undefined' || navigator.onLine)) {
+    await runGeminiCheckBatch(
+      activeJpgs.map((img) => ({ set, img })),
+      { label: `${set.setId} Auto-Curate` }
+    );
+    await refreshData();
+  }
+  const latestSet = state.sets.find((s) => s.setId === set.setId) || set;
+  const latestImages = state.images.filter((i) => i.setId === set.setId);
+  return { set: latestSet, setImages: latestImages };
+}
+
+async function applyCuratedPlanResult(set, setImages, plan, overrides = {}) {
+  const curated = buildCuratedRecords(set, setImages, plan, overrides);
+  await db.updateSet(curated.updatedSet);
+  if (curated.updatedImages.length > 0) {
+    await db.updateImagesBatch(curated.updatedImages);
+  }
+  if (state.activeSetId === curated.updatedSet.setId && curated.summary.sharpRefId) {
+    state.reviewPane.leftId = curated.summary.sharpRefId;
+  }
+  const delRes = await permanentlyDeleteImages(curated.deletedImages, { syncCloud: true });
+  await syncCuratedSetMetadataToCloud(curated.updatedSet, curated.updatedImages);
+  await refreshData();
+  return { curated, delRes };
+}
+
+async function openBatchCurateModal(setId, { autoAnalyze = true } = {}) {
+  let set = state.sets.find((s) => s.setId === setId);
+  if (!set) return;
+  let setImages = state.images.filter((i) => i.setId === setId);
+  const activeCount = setImages.filter((i) => !isImageSuperseded(i) && !i.isTestFixture).length;
+  if (activeCount === 0) {
+    showToast('Import photos into this Set first before auto-curating.', 'info');
+    return;
+  }
+
+  if (autoAnalyze) {
+    if (!state.geminiServerEnabled && (typeof navigator === 'undefined' || navigator.onLine)) {
+      showToast('Gemini AI not configured on server — curating using local metadata & EXIF scores.', 'warn', 4000);
+    } else if (typeof navigator !== 'undefined' && !navigator.onLine) {
+      showToast('Offline mode — curating using existing AI scores & EXIF/quality metrics.', 'info', 4000);
+    } else {
+      const analyzed = await ensureBatchAiAnalyzed(set, setImages);
+      set = analyzed.set;
+      setImages = analyzed.setImages;
+    }
+  }
+
+  let modalTargetCount = Number(state.meta?.aiConfig?.targetBestPerSet) || TARGET_SET_IMAGES;
+
+  const renderCuratePreview = (customSharpId = null) => {
+    const plan = planBatchCuration(set, setImages, { targetCount: modalTargetCount });
+    const allFittingJpgs = [
+      ...plan.selectedItems,
+      ...plan.overflowItems.filter((o) => !o.isExactDuplicate)
+    ];
+    const activeSharpId = customSharpId && allFittingJpgs.some((c) => c.imageId === customSharpId)
+      ? customSharpId
+      : (plan.sharpRefItem?.imageId || '');
+    const activeSharpItem = allFittingJpgs.find((c) => c.imageId === activeSharpId) || plan.sharpRefItem;
+    const defaultDeleteIds = new Set([
+      ...plan.offSubjectItems.filter((o) => o.recommendedDelete).map((o) => o.imageId),
+      ...plan.overflowItems.filter((o) => o.recommendedDelete).map((o) => o.imageId)
+    ]);
+
+    const getThumb = (imgId, fallbackFmt = 'JPG') => {
+      const src = state.thumbnails.get(imgId);
+      return src
+        ? `<img src="${src}" alt="Preview">`
+        : `<span>${esc(fallbackFmt)}</span>`;
+    };
+
+    openModal(`
+      <div class="section-header" style="margin-bottom:10px;">
+        <div>
+          <h2 class="section-title">AI Batch Auto-Curate &amp; Auto-Name (${esc(set.setId)})</h2>
+          <p class="section-subtitle">Auto-selects best Sharp Reference (T01), best variations, client filenames, and off-subject permanent deletions.</p>
+        </div>
+        <button id="btn-close-curate-modal" class="btn btn-ghost btn-sm" type="button">Close</button>
+      </div>
+
+      <div class="stack-md">
+        <div class="controls-grid" style="margin-top:0; padding:10px 12px; border:1px solid var(--border); border-radius:11px; background:var(--surface-subtle); align-items:end;">
+          <div>
+            <div class="field-label">Preview Client Folder Name</div>
+            <div class="mono" style="font-weight:800; font-size:0.9rem;">${esc(plan.previewFolderName)}</div>
+          </div>
+          <div>
+            <label class="field-label" for="input-curate-target">Target Best Photos / Batch</label>
+            <input id="input-curate-target" class="input input-sm mono" type="number" min="5" max="16" value="${modalTargetCount}" style="max-width:110px;">
+          </div>
+          <div>
+            <label style="display:flex; align-items:center; gap:7px; font-size:0.8rem; font-weight:600; cursor:pointer;">
+              <input id="chk-curate-apply-subject" type="checkbox" ${plan.suggestedSetSubject ? 'checked' : ''} ${plan.suggestedSetSubject ? '' : 'disabled'}>
+              Auto-set folder Subject (${esc(plan.suggestedSetSubject || 'Unresolved')})
+            </label>
+          </div>
+        </div>
+
+        ${plan.warnings.length > 0 ? `
+          <div style="padding:9px 12px; border-radius:10px; background:var(--warn-soft); color:#92400E; font-size:0.79rem; font-weight:600;">
+            ${plan.warnings.map((w) => `<div>• ${esc(w)}</div>`).join('')}
+          </div>
+        ` : ''}
+
+        <section class="curate-section is-sharp-box">
+          <div class="row-between" style="margin-bottom:6px;">
+            <strong style="font-size:0.88rem; color:#166534;">★ Auto-Selected Sharp Reference (Pinned as T01_Sharp.jpg)</strong>
+            ${activeSharpItem ? `<span class="curate-score-pill">Sharpness ${activeSharpItem.sharpnessScore} · Quality ${activeSharpItem.qualityScore}</span>` : ''}
+          </div>
+          ${allFittingJpgs.length === 0 ? `
+            <p style="margin:0; font-size:0.8rem; color:var(--danger);">No fitting delivery .JPG candidates available for Sharp Reference.</p>
+          ` : `
+            <div class="row-gap" style="align-items:center; flex-wrap:nowrap;">
+              <div class="qa-queue-thumb" data-cloud-thumb-slot="${esc(activeSharpItem.imageId)}">
+                ${getThumb(activeSharpItem.imageId, activeSharpItem.image?.exif?.format)}
+              </div>
+              <div style="flex:1; min-width:0;">
+                <label class="field-label" for="sel-curate-sharp-ref">Sharp Reference Candidate (Subject Match)</label>
+                <select id="sel-curate-sharp-ref" class="select select-sm">
+                  ${allFittingJpgs.map((c) => `
+                    <option value="${esc(c.imageId)}" ${c.imageId === activeSharpItem.imageId ? 'selected' : ''}>
+                      ${esc(c.image?.originalFileName || c.imageId)} (${esc(c.image?.tf || '?')}/${esc(c.image?.imageType || '?')} • S:${c.sharpnessScore} Q:${c.qualityScore})
+                    </option>
+                  `).join('')}
+                </select>
+                ${activeSharpItem.image?.imageType !== 'Sharp' ? `
+                  <label style="display:flex; align-items:center; gap:6px; margin-top:6px; font-size:0.77rem; font-weight:600; color:#92400E; cursor:pointer;">
+                    <input id="chk-curate-promote-sharp" type="checkbox">
+                    Promote chosen reference to <span class="mono">T/Sharp</span> (only if scene is actually crisp &amp; sharp)
+                  </label>
+                ` : ''}
+              </div>
+            </div>
+          `}
+        </section>
+
+        <section class="curate-section">
+          <div class="row-between">
+            <strong style="font-size:0.88rem;">✓ Auto-Selected Best Photos &amp; Auto-Names (${plan.selectedItems.length})</strong>
+            <span style="font-size:0.76rem; color:var(--ink-secondary);">Ranked by quality, sharpness, EXIF &amp; blur-type diversity</span>
+          </div>
+          <div class="curate-grid">
+            ${plan.selectedItems.map((it) => {
+              const isSharp = it.imageId === activeSharpItem?.imageId;
+              return `
+                <label class="curate-tile ${isSharp ? 'is-sharp' : ''}">
+                  <div class="curate-tile-media" data-cloud-thumb-slot="${esc(it.imageId)}">
+                    ${getThumb(it.imageId, it.image?.exif?.format)}
+                  </div>
+                  <div class="row-between" style="gap:4px;">
+                    <span class="mono" style="font-weight:700; word-break:break-all;">${esc(it.previewFileName)}</span>
+                    <input type="checkbox" data-curate-keep="${esc(it.imageId)}" checked ${isSharp ? 'disabled' : ''}>
+                  </div>
+                  <div class="row-gap" style="gap:4px;">
+                    ${isSharp ? '<span class="badge badge-sharp-ref" style="font-size:0.63rem; padding:1px 5px;">★ Sharp Ref</span>' : ''}
+                    <span class="curate-score-pill">Q:${it.qualityScore} S:${it.sharpnessScore}</span>
+                  </div>
+                  <div class="curate-reason">${esc(it.reason)}</div>
+                </label>
+              `;
+            }).join('')}
+          </div>
+        </section>
+
+        ${plan.overflowItems.length > 0 ? `
+          <section class="curate-section">
+            <div class="row-between">
+              <div>
+                <strong style="font-size:0.88rem;">⚠ Extra On-Subject &amp; Duplicate Photos (${plan.overflowItems.length})</strong>
+                <div style="font-size:0.75rem; color:var(--ink-secondary);">Exact duplicates pre-checked for delete; extras stay kept unless checked for permanent delete.</div>
+              </div>
+              <button id="btn-curate-trim-extras" class="btn btn-warn btn-sm" type="button">Check All Extras to Delete</button>
+            </div>
+            <div class="curate-grid">
+              ${plan.overflowItems.map((o) => `
+                <label class="curate-tile ${o.isExactDuplicate ? 'is-delete' : ''}">
+                  <div class="curate-tile-media" data-cloud-thumb-slot="${esc(o.imageId)}">
+                    ${getThumb(o.imageId, o.image?.exif?.format)}
+                  </div>
+                  <div class="mono" style="font-weight:700; word-break:break-all;">${esc(o.image?.originalFileName || o.imageId)}</div>
+                  <div class="curate-score-pill">Q:${o.qualityScore} S:${o.sharpnessScore}</div>
+                  <div class="curate-reason">${esc(o.reason)}</div>
+                  <div style="display:flex; align-items:center; gap:6px; margin-top:auto; font-weight:700; color:${o.protectedFromDelete ? 'var(--warn)' : 'var(--danger)'};">
+                    <input type="checkbox" data-curate-del-extra="${esc(o.imageId)}" ${defaultDeleteIds.has(o.imageId) ? 'checked' : ''} ${o.protectedFromDelete ? 'data-protected="1"' : ''}>
+                    ${o.protectedFromDelete ? 'QA Protected (opt-in)' : 'Delete permanently'}
+                  </div>
+                </label>
+              `).join('')}
+            </div>
+          </section>
+        ` : ''}
+
+        ${plan.offSubjectItems.length > 0 ? `
+          <section class="curate-section is-danger">
+            <div class="row-between">
+              <div>
+                <strong style="font-size:0.88rem; color:#991B1B;">🗑 Photos That Do Not Fit Assigned Subject — Permanent Delete (${plan.offSubjectItems.length})</strong>
+                <div style="font-size:0.75rem; color:#7F1D1D;">Removed from BOTH local IndexedDB and Supabase database + Storage when confirmed.</div>
+              </div>
+            </div>
+            <div class="curate-grid">
+              ${plan.offSubjectItems.map((o) => {
+                const ai = o.image?.aiAnalysis || {};
+                const confPct = Math.round((Number(o.confidence) || 0.75) * 100);
+                return `
+                  <label class="curate-tile is-delete">
+                    <div class="curate-tile-media" data-cloud-thumb-slot="${esc(o.imageId)}">
+                      ${getThumb(o.imageId, o.image?.exif?.format)}
+                    </div>
+                    <div class="mono" style="font-weight:700; word-break:break-all;">${esc(o.image?.originalFileName || o.imageId)}</div>
+                    <div class="row-gap" style="gap:4px;">
+                      <span class="badge badge-danger" style="font-size:0.63rem; padding:1px 5px;">${esc(ai.clientSubject || ai.collectionBucket || (o.isGarbage ? 'Unusable' : 'Off-Subject'))} · ${confPct}%</span>
+                    </div>
+                    <div class="curate-reason">${esc(o.reason)}</div>
+                    <div style="display:flex; align-items:center; gap:6px; margin-top:auto; font-weight:700; color:${o.protectedFromDelete ? '#92400E' : '#991B1B'};">
+                      <input type="checkbox" data-curate-del-off="${esc(o.imageId)}" ${defaultDeleteIds.has(o.imageId) ? 'checked' : ''}>
+                      ${o.protectedFromDelete ? 'QA Approved (uncheck unless sure)' : 'Delete Permanently'}
+                    </div>
+                  </label>
+                `;
+              }).join('')}
+            </div>
+          </section>
+        ` : ''}
+
+        <div class="row-between" style="padding-top:4px;">
+          <button id="btn-curate-cancel" class="btn btn-secondary" type="button">Cancel</button>
+          <button id="btn-curate-apply" class="btn btn-pass" type="button">
+            Apply Auto-Select, Auto-Name &amp; Delete (${defaultDeleteIds.size})
+          </button>
+        </div>
+      </div>
+    `);
+
+    modalPanel.className = 'modal-panel modal-curate';
+    hydrateMissingRemoteThumbnails(setImages);
+
+    const refreshApplyCount = () => {
+      const checkedDel = modalPanel.querySelectorAll('[data-curate-del-extra]:checked, [data-curate-del-off]:checked').length;
+      const btn = document.getElementById('btn-curate-apply');
+      if (btn) btn.textContent = `Apply Auto-Select, Auto-Name & Delete (${checkedDel})`;
+    };
+
+    document.getElementById('btn-close-curate-modal')?.addEventListener('click', closeModal);
+    document.getElementById('btn-curate-cancel')?.addEventListener('click', closeModal);
+
+    document.getElementById('input-curate-target')?.addEventListener('change', (e) => {
+      modalTargetCount = Math.max(5, Math.min(16, Math.round(Number(e.target.value) || TARGET_SET_IMAGES)));
+      renderCuratePreview(document.getElementById('sel-curate-sharp-ref')?.value || null);
+    });
+
+    document.getElementById('sel-curate-sharp-ref')?.addEventListener('change', (e) => {
+      renderCuratePreview(e.target.value);
+    });
+
+    document.getElementById('btn-curate-trim-extras')?.addEventListener('click', () => {
+      modalPanel.querySelectorAll('[data-curate-del-extra]').forEach((chk) => {
+        if (chk.dataset.protected !== '1') chk.checked = true;
+      });
+      refreshApplyCount();
+    });
+
+    modalPanel.querySelectorAll('[data-curate-del-extra], [data-curate-del-off]').forEach((chk) => {
+      chk.addEventListener('change', refreshApplyCount);
+    });
+
+    document.getElementById('btn-curate-apply')?.addEventListener('click', async () => {
+      const applyBtn = document.getElementById('btn-curate-apply');
+      if (applyBtn) {
+        applyBtn.disabled = true;
+        applyBtn.textContent = 'Curating & Deleting…';
+      }
+      const chosenRef = document.getElementById('sel-curate-sharp-ref')?.value || activeSharpId || null;
+      const promoteSharp = Boolean(document.getElementById('chk-curate-promote-sharp')?.checked);
+      const applySubject = Boolean(document.getElementById('chk-curate-apply-subject')?.checked);
+
+      const delIds = [];
+      modalPanel.querySelectorAll('[data-curate-del-extra]:checked, [data-curate-del-off]:checked').forEach((chk) => {
+        const id = chk.dataset.curateDelExtra || chk.dataset.curateDelOff;
+        if (id && id !== chosenRef) delIds.push(id);
+      });
+      const keepIds = [];
+      modalPanel.querySelectorAll('[data-curate-keep]:checked').forEach((chk) => {
+        const id = chk.dataset.curateKeep;
+        if (id && !delIds.includes(id)) keepIds.push(id);
+      });
+      if (chosenRef && !keepIds.includes(chosenRef)) keepIds.unshift(chosenRef);
+
+      try {
+        const { curated, delRes } = await applyCuratedPlanResult(set, setImages, plan, {
+          selectedSharpRefId: chosenRef,
+          keepIds,
+          deleteIds: delIds,
+          applySetSubject: applySubject,
+          promoteSharpRefIfNeeded: promoteSharp
+        });
+        closeModal();
+        showToast(
+          `Curated ${curated.summary.folderName}: ${curated.summary.keptCount} photo(s) auto-named & sharp ref set, ${delRes.localDeleted} deleted permanently${delRes.cloudDeleted > 0 ? ` (${delRes.cloudDeleted} removed from cloud)` : ''}.`,
+          'pass',
+          5200
+        );
+        if (state.tab === 'sets' && state.activeSetId === set.setId) {
+          renderSetWorkspace(set.setId);
+        } else {
+          render();
+        }
+      } catch (err) {
+        showToast(`Auto-curate failed: ${err.message}`, 'danger', 4500);
+        if (applyBtn) {
+          applyBtn.disabled = false;
+          refreshApplyCount();
+        }
+      }
+    });
+  };
+
+  renderCuratePreview();
+}
+
+async function openMultiSetBatchCurateModal(targetSets = []) {
+  const validSets = (targetSets || []).filter((s) =>
+    state.images.some((i) => i.setId === s.setId && !isImageSuperseded(i) && !i.isTestFixture)
+  );
+  if (validSets.length === 0) {
+    showToast('No Sets with active photos found to auto-curate.', 'info');
+    return;
+  }
+  if (validSets.length === 1) {
+    await openBatchCurateModal(validSets[0].setId, { autoAnalyze: true });
+    return;
+  }
+
+  // Analyze any unanalyzed JPGs across selected Sets when online & configured
+  if (state.geminiServerEnabled && (typeof navigator === 'undefined' || navigator.onLine)) {
+    const itemsToCheck = [];
+    for (const s of validSets) {
+      const imgs = state.images.filter(
+        (i) =>
+          i.setId === s.setId &&
+          !isImageSuperseded(i) &&
+          !i.isTestFixture &&
+          (i.exif?.format === 'JPEG' || (!i.exif?.format && /\.(jpe?g)$/i.test(i.originalFileName || ''))) &&
+          imageNeedsCurationAi(i)
+      );
+      for (const img of imgs) itemsToCheck.push({ set: s, img });
+    }
+    if (itemsToCheck.length > 0) {
+      await runGeminiCheckBatch(itemsToCheck, { label: `${validSets.length} Set Batch` });
+      await refreshData();
+    }
+  }
+
+  const targetCount = Number(state.meta?.aiConfig?.targetBestPerSet) || TARGET_SET_IMAGES;
+  const bundle = validSets.map((s) => {
+    const latestSet = state.sets.find((x) => x.setId === s.setId) || s;
+    const latestImgs = state.images.filter((i) => i.setId === s.setId);
+    const plan = planBatchCuration(latestSet, latestImgs, { targetCount });
+    return { set: latestSet, setImages: latestImgs, plan };
+  });
+
+  const deleteCandidates = [];
+  for (const entry of bundle) {
+    for (const o of entry.plan.offSubjectItems) {
+      deleteCandidates.push({ setId: entry.set.setId, kind: 'Off-Subject', item: o });
+    }
+    for (const d of entry.plan.overflowItems.filter((x) => x.isExactDuplicate)) {
+      deleteCandidates.push({ setId: entry.set.setId, kind: 'Exact Duplicate', item: d });
+    }
+  }
+  const preCheckedDeletes = deleteCandidates.filter((x) => x.item.recommendedDelete).map((x) => x.item.imageId);
+  const preDelSet = new Set(preCheckedDeletes);
+
+  openModal(`
+    <div class="section-header" style="margin-bottom:10px;">
+      <div>
+        <h2 class="section-title">Multi-Set AI Batch Auto-Curate (${bundle.length} Sets)</h2>
+        <p class="section-subtitle">Auto-selects best Sharp Ref (T01), best ${targetCount} photos, folder &amp; filenames per Set, and permanently removes off-subject / duplicate photos.</p>
+      </div>
+      <button id="btn-close-multi-curate" class="btn btn-ghost btn-sm" type="button">Close</button>
+    </div>
+
+    <div class="stack-md">
+      <div class="curate-section">
+        <strong style="font-size:0.86rem;">Batch Plan Per Set</strong>
+        <div class="stack-sm" style="margin-top:8px;">
+          ${bundle.map(({ set, plan }) => `
+            <div style="padding:8px 10px; border:1px solid var(--border); border-radius:9px; background:#fff; display:flex; flex-wrap:wrap; justify-content:space-between; gap:8px; align-items:center;">
+              <div>
+                <div class="mono" style="font-weight:800; font-size:0.83rem;">${esc(plan.previewFolderName)}</div>
+                <div style="font-size:0.75rem; color:var(--ink-secondary);">
+                  ★ Ref: <span class="mono">${esc(plan.sharpRefItem?.image?.originalFileName || 'None')}</span> → <span class="mono">${esc(plan.sharpRefItem?.previewFileName || '—')}</span>
+                  • Keeping <strong>${plan.selectedItems.length}</strong> best
+                </div>
+              </div>
+              <div class="row-gap" style="gap:5px;">
+                <span class="badge ${plan.offSubjectItems.length > 0 ? 'badge-danger' : 'badge-pass'}">
+                  Off-Subject: ${plan.offSubjectItems.length}
+                </span>
+                ${plan.overflowItems.length > 0 ? `<span class="badge badge-warn">Extras/Dup: ${plan.overflowItems.length}</span>` : ''}
+              </div>
+            </div>
+          `).join('')}
+        </div>
+      </div>
+
+      ${deleteCandidates.length > 0 ? `
+        <section class="curate-section is-danger">
+          <strong style="font-size:0.86rem; color:#991B1B;">🗑 Permanent Deletions Across Batch (${deleteCandidates.length})</strong>
+          <p style="margin:3px 0 8px; font-size:0.76rem; color:#7F1D1D;">Checked items are permanently deleted from IndexedDB and Supabase DB + Storage.</p>
+          <div class="curate-grid">
+            ${deleteCandidates.map(({ setId, kind, item }) => {
+              const thumb = state.thumbnails.get(item.imageId);
+              return `
+                <label class="curate-tile is-delete">
+                  <div class="curate-tile-media" data-cloud-thumb-slot="${esc(item.imageId)}">
+                    ${thumb ? `<img src="${thumb}" alt="Delete preview">` : '<span>JPG</span>'}
+                  </div>
+                  <div class="mono" style="font-weight:700; word-break:break-all;">${esc(setId)} / ${esc(item.image?.originalFileName || item.imageId)}</div>
+                  <span class="badge badge-danger" style="font-size:0.62rem; padding:1px 5px;">${esc(kind)}</span>
+                  <div class="curate-reason">${esc(item.reason)}</div>
+                  <div style="display:flex; align-items:center; gap:6px; margin-top:auto; font-weight:700; color:#991B1B;">
+                    <input type="checkbox" data-multi-curate-del="${esc(item.imageId)}" data-multi-set="${esc(setId)}" ${preDelSet.has(item.imageId) ? 'checked' : ''}>
+                    ${item.protectedFromDelete ? 'QA Approved (opt-in)' : 'Delete permanently'}
+                  </div>
+                </label>
+              `;
+            }).join('')}
+          </div>
+        </section>
+      ` : `
+        <div style="padding:10px 12px; border-radius:10px; background:var(--pass-soft); color:var(--pass); font-size:0.82rem; font-weight:600;">
+          ✓ All photos across ${bundle.length} Set(s) fit their assigned subjects! Confirming will auto-select Sharp Refs &amp; auto-name all files.
+        </div>
+      `}
+
+      <div class="row-between">
+        <button id="btn-multi-curate-cancel" class="btn btn-secondary" type="button">Cancel</button>
+        <button id="btn-multi-curate-apply" class="btn btn-pass" type="button">
+          Apply Batch Curate (${bundle.length} Sets) &amp; Delete (${preDelSet.size})
+        </button>
+      </div>
+    </div>
+  `);
+
+  modalPanel.className = 'modal-panel modal-curate';
+  hydrateMissingRemoteThumbnails(bundle.flatMap((b) => b.setImages));
+
+  const updateMultiBtn = () => {
+    const cnt = modalPanel.querySelectorAll('[data-multi-curate-del]:checked').length;
+    const btn = document.getElementById('btn-multi-curate-apply');
+    if (btn) btn.textContent = `Apply Batch Curate (${bundle.length} Sets) & Delete (${cnt})`;
+  };
+
+  document.getElementById('btn-close-multi-curate')?.addEventListener('click', closeModal);
+  document.getElementById('btn-multi-curate-cancel')?.addEventListener('click', closeModal);
+  modalPanel.querySelectorAll('[data-multi-curate-del]').forEach((chk) => {
+    chk.addEventListener('change', updateMultiBtn);
+  });
+
+  document.getElementById('btn-multi-curate-apply')?.addEventListener('click', async () => {
+    const btn = document.getElementById('btn-multi-curate-apply');
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = 'Applying Batch Curation…';
+    }
+    const delBySet = new Map();
+    modalPanel.querySelectorAll('[data-multi-curate-del]:checked').forEach((chk) => {
+      const id = chk.dataset.multiCurateDel;
+      const sid = chk.dataset.multiSet;
+      if (!delBySet.has(sid)) delBySet.set(sid, []);
+      delBySet.get(sid).push(id);
+    });
+
+    let totalKept = 0;
+    let totalDeleted = 0;
+    let totalCloudDeleted = 0;
+    try {
+      for (const { set, setImages, plan } of bundle) {
+        const setDelIds = delBySet.get(set.setId) || [];
+        const { curated, delRes } = await applyCuratedPlanResult(set, setImages, plan, {
+          deleteIds: setDelIds,
+          applySetSubject: true
+        });
+        totalKept += curated.summary.keptCount;
+        totalDeleted += delRes.localDeleted;
+        totalCloudDeleted += delRes.cloudDeleted;
+      }
+      closeModal();
+      showToast(
+        `Batch curated ${bundle.length} Set(s): ${totalKept} kept & auto-named, ${totalDeleted} deleted permanently${totalCloudDeleted > 0 ? ` (${totalCloudDeleted} cloud)` : ''}.`,
+        'pass',
+        5500
+      );
+      render();
+    } catch (err) {
+      showToast(`Multi-set batch curate error: ${err.message}`, 'danger', 4500);
+      if (btn) {
+        btn.disabled = false;
+        updateMultiBtn();
+      }
+    }
+  });
+}
+
 /* ============================================================================
  * VIEW 0: OPERATIONS & QA DASHBOARD (ADMIN GALLERY + COLLECTOR HUB)
  * ========================================================================== */
@@ -1269,6 +1935,7 @@ function renderDashboardView() {
               <option value="all" ${gallerySetFilter === 'all' ? 'selected' : ''}>All Sets (${state.sets.length})</option>
               ${state.sets.map((s) => `<option value="${esc(s.setId)}" ${gallerySetFilter === s.setId ? 'selected' : ''}>${esc(computeSetFolderName(s))}</option>`).join('')}
             </select>
+            <button id="btn-admin-auto-curate" class="btn btn-pass btn-sm" type="button" ${galleryImages.length === 0 || state.aiBusy ? 'disabled' : ''}>${state.aiBusy ? 'AI Working…' : 'Auto-Curate Batch'}</button>
             <button id="btn-admin-refresh-cloud" class="btn btn-primary btn-sm" type="button" ${supaConfigured ? '' : 'disabled'}>Refresh Cloud Uploads</button>
             <button id="btn-admin-push-qa" class="btn btn-secondary btn-sm" type="button" ${supaConfigured ? '' : 'disabled'}>Push QA Decisions</button>
           </div>
@@ -1380,6 +2047,9 @@ function renderDashboardView() {
           <p class="section-subtitle">Uploaded Set photos awaiting human QA or flagged by Gemini Vision</p>
         </div>
         <div class="row-gap">
+          <button id="btn-dash-auto-curate" class="btn btn-secondary btn-sm" type="button" ${state.sets.length === 0 || state.aiBusy ? 'disabled' : ''}>
+            Auto-Curate Batch
+          </button>
           <button id="btn-dash-ai-batch" class="btn btn-primary btn-sm" type="button" ${uncheckedJpgItems.length === 0 || state.aiBusy ? 'disabled' : ''}>
             ${state.aiBusy ? 'AI Checking…' : `AI Check Unchecked (${Math.min(12, uncheckedJpgItems.length)})`}
           </button>
@@ -1564,6 +2234,16 @@ function renderDashboardView() {
     } catch (err) {
       showToast(err.message, 'danger');
     }
+  });
+
+  document.getElementById('btn-admin-auto-curate')?.addEventListener('click', async () => {
+    const selVal = document.getElementById('sel-admin-gallery-set')?.value || state.adminGallerySetFilter || 'all';
+    const targetSets = selVal === 'all' ? state.sets : state.sets.filter((s) => s.setId === selVal);
+    await openMultiSetBatchCurateModal(targetSets);
+  });
+
+  document.getElementById('btn-dash-auto-curate')?.addEventListener('click', async () => {
+    await openMultiSetBatchCurateModal(state.sets);
   });
 
   document.getElementById('btn-dash-ai-batch')?.addEventListener('click', async () => {
@@ -1806,6 +2486,9 @@ function renderSetsList() {
           const pct = Math.min(100, Math.round((counts.eligibleCount / TARGET_SET_IMAGES) * 100));
           const bucket = BUCKET_MAP[set.collectionBucket];
           const needsLegacy = Boolean(set.needsLegacyReview) || imgs.some((i) => i.needsLegacyReview);
+          const offSubjCount = imgs.filter(
+            (i) => !isImageSuperseded(i) && !i.isTestFixture && (i.aiAnalysis?.fitsSetSubject === false || i.aiAnalysis?.isUnusableGarbage)
+          ).length;
           return `
             <article class="set-card" tabindex="0" data-open-set="${esc(set.setId)}">
               <div class="set-card-top">
@@ -1830,6 +2513,8 @@ function renderSetsList() {
 
               <div class="set-meta-row">
                 <span class="badge ${counts.sharpCount >= 1 ? 'badge-pass' : 'badge-warn'}">Sharp: ${counts.sharpCount}</span>
+                ${set.lastAutoCuratedAt ? '<span class="badge badge-sharp-ref">★ Curated</span>' : ''}
+                ${offSubjCount > 0 ? `<span class="badge badge-danger">Off-Subject: ${offSubjCount}</span>` : ''}
                 <span class="badge ${counts.exifWarningCount === 0 && counts.deliveryJpegCount > 0 ? 'badge-pass' : 'badge-warn'}">
                   ${counts.exifWarningCount > 0 ? `EXIF Warn: ${counts.exifWarningCount}` : (counts.deliveryJpegCount > 0 ? 'EXIF OK' : 'No JPGs')}
                 </span>
@@ -1946,7 +2631,11 @@ async function renderSetWorkspace(setId) {
 
   // Prepare integrated side-by-side split pane data
   const sharpChoices = activeItems.filter((i) => i.imageType === 'Sharp' && i.deliveryJpeg);
-  const leftItem = sharpChoices.find((i) => i.imageId === state.reviewPane.leftId) || sharpChoices[0] || activeItems[0];
+  const leftItem =
+    activeItems.find((i) => i.imageId === state.reviewPane.leftId) ||
+    activeItems.find((i) => set.primaryReferenceImageId && i.imageId === set.primaryReferenceImageId) ||
+    sharpChoices[0] ||
+    activeItems[0];
   const rightItem = activeItems.find((i) => i.imageId === state.reviewPane.rightId)
     || activeItems.find((i) => leftItem && i.imageId !== leftItem.imageId)
     || leftItem;
@@ -1992,7 +2681,10 @@ async function renderSetWorkspace(setId) {
     statusBadgeLabel = 'Draft (Needs Set ID Range)';
   }
 
-  const sharpRefItem = activeItems.find((it) => it.imageType === 'Sharp' && it.deliveryJpeg) || null;
+  const sharpRefItem =
+    activeItems.find((it) => set.primaryReferenceImageId && it.imageId === set.primaryReferenceImageId) ||
+    activeItems.find((it) => it.imageType === 'Sharp' && it.deliveryJpeg) ||
+    null;
 
   viewRoot.innerHTML = `
     <div class="card">
@@ -2000,7 +2692,8 @@ async function renderSetWorkspace(setId) {
         <button id="btn-back-sets" class="btn btn-secondary btn-sm" type="button">← All Sets</button>
         <div class="row-gap">
           ${set.isDraft ? `<button id="btn-promote-draft" class="btn btn-pass btn-sm" type="button">Assign Official Set ID</button>` : ''}
-          <button id="btn-ai-check-set" class="btn btn-primary btn-sm" type="button">${state.aiBusy ? 'AI Checking…' : 'AI Auto-Check Set'}</button>
+          <button id="btn-auto-curate-set" class="btn btn-pass btn-sm" type="button" ${state.aiBusy ? 'disabled' : ''}>${state.aiBusy ? 'AI Working…' : 'Auto-Curate & Name Set'}</button>
+          <button id="btn-ai-check-set" class="btn btn-primary btn-sm" type="button" ${state.aiBusy ? 'disabled' : ''}>${state.aiBusy ? 'AI Checking…' : 'AI Auto-Check Set'}</button>
           <button id="btn-set-guide" class="btn btn-secondary btn-sm" type="button">Photo Guide</button>
           <button id="btn-edit-set" class="btn btn-secondary btn-sm" type="button">Edit Set</button>
           <button id="btn-open-consent" class="btn ${validation.consentRequired && !validation.hasConsent ? 'btn-warn' : 'btn-secondary'} btn-sm" type="button">
@@ -2137,6 +2830,7 @@ async function renderSetWorkspace(setId) {
                   <button class="btn ${f.escalatedToQa ? 'btn-pass' : 'btn-primary'} btn-sm" type="button" data-flag-send-qa="${esc(img.id)}">
                     ${f.escalatedToQa ? 'Sent to QA ✓' : 'Send to QA'}
                   </button>
+                  <button class="btn ${f.offSubject ? 'btn-danger' : 'btn-secondary'} btn-sm" type="button" data-flag-delete-permanent="${esc(img.id)}">Delete Permanently</button>
                 </div>
               </div>
             `;
@@ -2168,13 +2862,17 @@ async function renderSetWorkspace(setId) {
           ${activeItems.map((it) => {
             const thumb = state.thumbnails.get(it.imageId);
             const isSharp = it.imageType === 'Sharp';
+            const isAutoSharpRef = Boolean(it.image?.isAutoSelectedSharpRef || set.primaryReferenceImageId === it.imageId);
+            const isOffSubj = Boolean(it.image?.aiAnalysis?.fitsSetSubject === false || it.image?.aiAnalysis?.isUnusableGarbage);
             return `
-              <div class="submit-thumb-tile ${isSharp ? 'is-sharp' : ''}">
+              <div class="submit-thumb-tile ${isSharp || isAutoSharpRef ? 'is-sharp' : ''}">
                 <div class="submit-thumb-media" data-cloud-thumb-slot="${esc(it.imageId)}" data-open-lightbox="${esc(it.imageId)}" title="Click to preview full resolution">
                   ${thumb ? `<img src="${thumb}" alt="${esc(it.fileName)}">` : `<span>${esc(it.image?.exif?.format || 'JPG')}</span>`}
                 </div>
                 <div class="mono" style="font-size:0.71rem; font-weight:700; word-break:break-all;">${esc(it.fileName)}</div>
                 <div class="row-gap" style="gap:4px;">
+                  ${isAutoSharpRef ? '<span class="badge badge-sharp-ref" style="font-size:0.65rem; padding:2px 6px;">★ Sharp Ref</span>' : ''}
+                  ${isOffSubj ? '<span class="badge badge-danger" style="font-size:0.65rem; padding:2px 6px;">Off-Subject</span>' : ''}
                   <span class="badge ${it.tf === 'T' ? 'badge-pass' : 'badge-info'}" style="font-size:0.65rem; padding:2px 6px;">${esc(it.tf || '?')} • ${esc(it.imageType || 'Untagged')}${it.bokehStrength ? ' ' + esc(it.bokehStrength) : ''}</span>
                   ${it.image?.collectorEscalatedToQa ? `<span class="badge badge-ai" style="font-size:0.65rem; padding:2px 6px;">QA Flag</span>` : ''}
                 </div>
@@ -2541,10 +3239,13 @@ function renderPhotoCardHtml(set, item, allActive, setConsents) {
             </div>
             <div class="row-gap">
               <span class="badge ${exifBadgeClass}">${esc(exifBadgeText)}</span>
+              ${(img.isAutoSelectedSharpRef || set.primaryReferenceImageId === img.id) ? '<span class="badge badge-sharp-ref">★ Sharp Ref</span>' : ''}
+              ${(img.aiAnalysis?.fitsSetSubject === false || img.aiAnalysis?.isUnusableGarbage) ? '<span class="badge badge-danger">Off-Subject</span>' : ''}
               <span class="badge ${img.qaStatus === 'Internally Approved' ? 'badge-pass' : (isImageRejectedOrHeld(img) ? 'badge-danger' : 'badge-warn')}">
                 ${esc(img.qaStatus || img.qcStatus || 'Awaiting QA')}
               </span>
               ${img.aiAnalysis ? `<span class="badge ${img.aiAnalysis.needsManualReview ? 'badge-warn' : 'badge-ai'}">${img.aiAnalysis.needsManualReview ? 'AI Flagged' : 'AI Checked'} · ${Math.round((Number(img.aiAnalysis.confidence) || 0.75) * 100)}%</span>` : ''}
+              ${typeof img.aiAnalysis?.qualityScore === 'number' ? `<span class="curate-score-pill">Q:${img.aiAnalysis.qualityScore} · S:${img.aiAnalysis.sharpnessScore ?? '—'}</span>` : ''}
               ${img.hasPreservedHeic ? `<span class="badge badge-info">HEIC Preserved (${esc(img.heicConversionStatus || 'Verified')})</span>` : ''}
               ${img.needsLegacyReview ? '<span class="badge badge-danger">Legacy Review</span>' : ''}
               ${!secondState.resolved ? '<span class="badge badge-warn">2nd Review Needed</span>' : ''}
@@ -2565,6 +3266,9 @@ function renderPhotoCardHtml(set, item, allActive, setConsents) {
               • Bucket <span class="mono">${esc(img.aiAnalysis.collectionBucket)}</span>
               • Subject <span class="mono">${esc(img.aiAnalysis.clientSubject || 'Hold / Unresolved')}</span>
               — ${esc(img.aiAnalysis.rationale || '')}
+              ${img.aiAnalysis.fitsSetSubject === false || img.aiAnalysis.isUnusableGarbage
+                ? `<div style="margin-top:3px; font-weight:700; color:#991B1B;">Subject Fit Mismatch: ${esc(img.aiAnalysis.subjectFitReason || 'Does not match assigned Set subject.')}</div>`
+                : ''}
               ${Array.isArray(img.aiAnalysis.complianceFlags) && img.aiAnalysis.complianceFlags.length > 0
                 ? `<div style="margin-top:3px; font-weight:600; color:#92400E;">Flags: ${img.aiAnalysis.complianceFlags.map((f) => esc(f)).join(', ')}</div>`
                 : ''}
@@ -2723,6 +3427,10 @@ function wireSetWorkspaceEvents(set, _validation, activeItems, rightItem) {
       lightingCode: set.lightingCategory || 'Daylight',
       setFolderName: computeSetFolderName(set)
     });
+  });
+
+  document.getElementById('btn-auto-curate-set')?.addEventListener('click', async () => {
+    await openBatchCurateModal(set.setId, { autoAnalyze: true });
   });
 
   document.getElementById('btn-ai-check-set')?.addEventListener('click', async () => {
@@ -3139,9 +3847,18 @@ function wireSetWorkspaceEvents(set, _validation, activeItems, rightItem) {
 
   viewRoot.querySelectorAll('[data-delete-image]').forEach((btn) => {
     btn.addEventListener('click', async () => {
-      await db.deleteImage(btn.dataset.deleteImage);
-      await refreshData();
-      showToast('Photo removed & remaining files re-sequenced.', 'info');
+      const targetImg = getImg(btn.dataset.deleteImage);
+      if (targetImg) {
+        const res = await permanentlyDeleteImages([targetImg], { syncCloud: true });
+        showToast(
+          `Photo permanently removed & remaining files re-sequenced${res.cloudDeleted > 0 ? ' (deleted from cloud)' : ''}.`,
+          'info'
+        );
+      } else {
+        await db.deleteImage(btn.dataset.deleteImage);
+        await refreshData();
+        showToast('Photo removed & remaining files re-sequenced.', 'info');
+      }
       renderSetWorkspace(set.setId);
     });
   });
@@ -3230,6 +3947,23 @@ function wireSetWorkspaceEvents(set, _validation, activeItems, rightItem) {
       });
       await refreshData();
       showToast('Photo escalated to QA reviewer (does not trigger an automatic reshoot).', 'pass');
+      renderSetWorkspace(set.setId);
+    });
+  });
+
+  viewRoot.querySelectorAll('[data-flag-delete-permanent]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const img = getImg(btn.dataset.flagDeletePermanent);
+      if (!img) return;
+      if (!confirm(`Permanently delete ${img.originalFileName || img.id} from this device and Supabase cloud storage? This cannot be undone.`)) {
+        return;
+      }
+      const res = await permanentlyDeleteImages([img], { syncCloud: true });
+      showToast(
+        `Photo permanently deleted${res.cloudDeleted > 0 ? ' from device & cloud storage' : ' from Set'}.`,
+        'warn',
+        4000
+      );
       renderSetWorkspace(set.setId);
     });
   });
@@ -3347,7 +4081,7 @@ async function handleFileImports(set, fileList) {
 
   if (
     newlyImportedJpgIds.length > 0 &&
-    state.meta?.aiConfig?.autoCheckOnImport &&
+    (state.meta?.aiConfig?.autoCheckOnImport || state.meta?.aiConfig?.autoCurateAfterImport) &&
     state.geminiServerEnabled &&
     navigator.onLine
   ) {
@@ -3357,6 +4091,47 @@ async function handleFileImports(set, fileList) {
       .map((img) => ({ set, img }));
     if (items.length > 0) {
       await runGeminiCheckBatch(items, { label: `${set.setId} import` });
+
+      if (state.meta?.aiConfig?.autoCurateAfterImport) {
+        const curSet = state.sets.find((s) => s.setId === set.setId) || set;
+        const curSetImgs = state.images.filter((i) => i.setId === set.setId);
+        const targetCount = Number(state.meta?.aiConfig?.targetBestPerSet) || TARGET_SET_IMAGES;
+        const plan = planBatchCuration(curSet, curSetImgs, { targetCount });
+
+        if (state.meta?.aiConfig?.autoDeleteHighConfOffSubject) {
+          const highConfOff = plan.offSubjectItems
+            .filter((o) => !o.protectedFromDelete && (Number(o.confidence) || 0) >= 0.85)
+            .map((o) => o.imageId);
+          const dupIds = plan.overflowItems
+            .filter((x) => x.isExactDuplicate && !x.protectedFromDelete)
+            .map((x) => x.imageId);
+          const autoDelIds = Array.from(new Set([...highConfOff, ...dupIds]));
+          const { curated, delRes } = await applyCuratedPlanResult(curSet, curSetImgs, plan, {
+            deleteIds: autoDelIds,
+            applySetSubject: true
+          });
+          const remainingOff = plan.offSubjectItems.filter((o) => !autoDelIds.includes(o.imageId));
+          showToast(
+            `Auto-curated ${curated.summary.folderName}: Sharp ref set, ${curated.summary.keptCount} photo(s) auto-named, ${delRes.localDeleted} high-confidence off-subject/duplicate deleted.${remainingOff.length > 0 ? ` ${remainingOff.length} lower-confidence/protected item(s) still need manual review in Auto-Curate & Name Set.` : ''}`,
+            remainingOff.length > 0 ? 'warn' : 'pass',
+            5500
+          );
+          renderSetWorkspace(curSet.setId);
+        } else if (plan.offSubjectItems.length > 0 || plan.overflowItems.length > 0) {
+          await openBatchCurateModal(curSet.setId, { autoAnalyze: false });
+        } else {
+          const { curated } = await applyCuratedPlanResult(curSet, curSetImgs, plan, {
+            deleteIds: [],
+            applySetSubject: true
+          });
+          showToast(
+            `Auto-selected Sharp Ref & auto-named ${curated.summary.keptCount} photo(s) in ${curated.summary.folderName}.`,
+            'pass',
+            4500
+          );
+          renderSetWorkspace(curSet.setId);
+        }
+      }
     }
   }
 }
@@ -5467,18 +6242,32 @@ async function openSettingsModal() {
 
       <div style="padding: 12px; border: 1px solid var(--border); border-radius: 11px; background: #F5F7FF;">
         <div class="row-between">
-          <strong style="font-size: 0.88rem; color: #1E1B4B;">Gemini Vision AI Auto-Check</strong>
+          <strong style="font-size: 0.88rem; color: #1E1B4B;">Gemini Vision AI Auto-Check &amp; Batch Curation</strong>
           <span class="badge ${state.geminiServerEnabled ? 'badge-pass' : 'badge-warn'}">
             ${state.geminiServerEnabled ? `Server Ready (${esc(state.geminiModel)})` : 'Needs GEMINI_API_KEY in Vercel'}
           </span>
         </div>
         <p style="margin: 6px 0 8px; font-size: 0.78rem; color: #312E81;">
-          Sends a throwaway resized preview to <span class="mono">/api/gemini-analyze</span> to suggest T/F, ImageType, Bokeh, Bucket, Subject, and bystander consent flags without altering raw <span class="mono">.JPG</span> bytes.
+          Sends a throwaway resized preview to <span class="mono">/api/gemini-analyze</span> to suggest T/F, ImageType, Bokeh, Bucket, Subject, subject-fit &amp; quality scores without altering raw <span class="mono">.JPG</span> bytes.
         </p>
-        <label style="display:flex; align-items:center; gap:8px; font-size:0.81rem; font-weight:600; cursor:pointer; color:#1E1B4B;">
-          <input id="chk-ai-auto-import" type="checkbox" ${state.meta?.aiConfig?.autoCheckOnImport ? 'checked' : ''}>
-          Auto-check newly imported .JPGs with Gemini Vision when online
-        </label>
+        <div class="stack-sm">
+          <label style="display:flex; align-items:center; gap:8px; font-size:0.81rem; font-weight:600; cursor:pointer; color:#1E1B4B;">
+            <input id="chk-ai-auto-import" type="checkbox" ${state.meta?.aiConfig?.autoCheckOnImport ? 'checked' : ''}>
+            Auto-check newly imported .JPGs with Gemini Vision when online
+          </label>
+          <label style="display:flex; align-items:center; gap:8px; font-size:0.81rem; font-weight:600; cursor:pointer; color:#1E1B4B;">
+            <input id="chk-ai-auto-curate" type="checkbox" ${state.meta?.aiConfig?.autoCurateAfterImport ? 'checked' : ''}>
+            Auto-curate batch after import (auto-select sharp ref, rank best photos &amp; auto-name)
+          </label>
+          <label style="display:flex; align-items:center; gap:8px; font-size:0.81rem; font-weight:600; cursor:pointer; color:#991B1B;">
+            <input id="chk-ai-auto-delete" type="checkbox" ${state.meta?.aiConfig?.autoDeleteHighConfOffSubject ? 'checked' : ''}>
+            Auto-delete high-confidence (≥85%) off-subject photos immediately without confirmation
+          </label>
+          <div class="row-gap" style="margin-top:4px;">
+            <label class="field-label" for="input-ai-target-best" style="margin:0; color:#1E1B4B;">Target best photos per batch (5–16):</label>
+            <input id="input-ai-target-best" class="input input-sm mono" type="number" min="5" max="16" value="${Number(state.meta?.aiConfig?.targetBestPerSet) || 8}" style="max-width:86px;">
+          </div>
+        </div>
       </div>
 
       <div style="padding: 12px; border: 1px solid var(--border); border-radius: 11px; font-size: 0.82rem;">
@@ -5492,15 +6281,45 @@ async function openSettingsModal() {
 
   document.getElementById('btn-close-modal')?.addEventListener('click', closeModal);
 
-  document.getElementById('chk-ai-auto-import')?.addEventListener('change', async (e) => {
+  const saveAiConfigPatch = async (patch, toastMsg) => {
     const nextAiCfg = {
       ...(state.meta?.aiConfig || {}),
-      autoCheckOnImport: Boolean(e.target.checked),
+      ...patch,
       model: state.geminiModel || 'gemini-3.5-flash-lite'
     };
     await db.setMetaKey('aiConfig', nextAiCfg);
     await refreshData();
-    showToast(`Gemini auto-check on import ${e.target.checked ? 'enabled' : 'disabled'}.`, 'pass');
+    if (toastMsg) showToast(toastMsg, 'pass');
+  };
+
+  document.getElementById('chk-ai-auto-import')?.addEventListener('change', (e) => {
+    saveAiConfigPatch(
+      { autoCheckOnImport: Boolean(e.target.checked) },
+      `Gemini auto-check on import ${e.target.checked ? 'enabled' : 'disabled'}.`
+    );
+  });
+
+  document.getElementById('chk-ai-auto-curate')?.addEventListener('change', (e) => {
+    saveAiConfigPatch(
+      { autoCurateAfterImport: Boolean(e.target.checked) },
+      `Auto-curate after import ${e.target.checked ? 'enabled' : 'disabled'}.`
+    );
+  });
+
+  document.getElementById('chk-ai-auto-delete')?.addEventListener('change', (e) => {
+    saveAiConfigPatch(
+      { autoDeleteHighConfOffSubject: Boolean(e.target.checked) },
+      `High-confidence auto-delete ${e.target.checked ? 'enabled' : 'disabled'}.`
+    );
+  });
+
+  document.getElementById('input-ai-target-best')?.addEventListener('change', (e) => {
+    const clamped = Math.max(5, Math.min(16, Math.round(Number(e.target.value) || 8)));
+    e.target.value = String(clamped);
+    saveAiConfigPatch(
+      { targetBestPerSet: clamped },
+      `Target best photos per batch set to ${clamped}.`
+    );
   });
 
   document.getElementById('btn-reshow-banner')?.addEventListener('click', async () => {

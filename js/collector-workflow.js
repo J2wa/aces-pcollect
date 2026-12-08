@@ -127,8 +127,18 @@ export function computeFlaggedPhotoItems(set, validation, consents = []) {
       blockerReasons.push(consentState.missingReason || 'Signed likeness/pet consent required before submission.');
     }
 
-    // AI uncertainty or borderline / mild blur -> Reviewer QA flag, NOT an automatic reshoot!
+    // AI off-subject or unusable garbage -> hard Step 5 blocker with Delete Permanently action
     const ai = img.aiAnalysis;
+    const offSubject = Boolean(ai?.fitsSetSubject === false || ai?.isUnusableGarbage === true);
+    if (offSubject) {
+      blockerReasons.push(
+        ai?.subjectFitReason
+          ? `Off-subject: ${ai.subjectFitReason}`
+          : 'Photo does not fit assigned Set subject — delete permanently or replace.'
+      );
+    }
+
+    // AI uncertainty or borderline / mild blur -> Reviewer QA flag, NOT an automatic reshoot!
     const secondState = getSecondReviewState(img);
     if (ai?.needsManualReview || (ai?.complianceFlags || []).some((f) => f === 'low_confidence_review' || f === 'architecture_clarification_required')) {
       reviewReasons.push(
@@ -162,7 +172,9 @@ export function computeFlaggedPhotoItems(set, validation, consents = []) {
     const blocksSubmission = severity === 'blocker' || (severity === 'review' && !escalatedToQa && !item.subjectResolved);
 
     let suggestedAction = 'correct';
-    if (item.unconvertedHeic || !item.deliveryJpeg || dupShaIds.has(item.imageId) || img.exif?.status === 'Missing') {
+    if (offSubject) {
+      suggestedAction = 'delete_permanent';
+    } else if (item.unconvertedHeic || !item.deliveryJpeg || dupShaIds.has(item.imageId) || img.exif?.status === 'Missing') {
       suggestedAction = 'replace';
     } else if (img.qaStatus === 'Needs Reshoot' || img.qcStatus === 'Needs Re-shoot') {
       suggestedAction = 'retake';
@@ -180,6 +192,7 @@ export function computeFlaggedPhotoItems(set, validation, consents = []) {
       severity,
       blocksSubmission,
       escalatedToQa,
+      offSubject,
       suggestedAction
     });
   }

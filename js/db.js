@@ -206,9 +206,16 @@ export async function getMeta() {
     activeCollectorId: 'Collector-1',
     activeSession: null,
     sessionHistory: [],
-    aiConfig: { autoCheckOnImport: false, model: 'gemini-3.5-flash-lite' },
+    aiConfig: {
+      autoCheckOnImport: false,
+      autoCurateAfterImport: false,
+      autoDeleteHighConfOffSubject: false,
+      targetBestPerSet: 8,
+      model: 'gemini-3.5-flash-lite'
+    },
     pendingQaUploadSessionIds: [],
-    pendingQaUploadSetIds: []
+    pendingQaUploadSetIds: [],
+    pendingCloudDeleteImages: []
   };
   for (const row of rows) {
     map[row.key] = row.value;
@@ -218,11 +225,16 @@ export async function getMeta() {
   if (!Array.isArray(map.sessionHistory)) map.sessionHistory = [];
   if (!Array.isArray(map.pendingQaUploadSessionIds)) map.pendingQaUploadSessionIds = [];
   if (!Array.isArray(map.pendingQaUploadSetIds)) map.pendingQaUploadSetIds = [];
-  if (!map.aiConfig || typeof map.aiConfig !== 'object') {
-    map.aiConfig = { autoCheckOnImport: false, model: 'gemini-3.5-flash-lite' };
-  } else if (map.aiConfig.model === 'gemini-2.5-flash') {
-    map.aiConfig = { ...map.aiConfig, model: 'gemini-3.5-flash-lite' };
-  }
+  if (!Array.isArray(map.pendingCloudDeleteImages)) map.pendingCloudDeleteImages = [];
+  const rawAi = map.aiConfig && typeof map.aiConfig === 'object' ? map.aiConfig : {};
+  const rawTarget = Number(rawAi.targetBestPerSet);
+  map.aiConfig = {
+    autoCheckOnImport: Boolean(rawAi.autoCheckOnImport),
+    autoCurateAfterImport: Boolean(rawAi.autoCurateAfterImport),
+    autoDeleteHighConfOffSubject: Boolean(rawAi.autoDeleteHighConfOffSubject),
+    targetBestPerSet: Number.isFinite(rawTarget) ? Math.max(5, Math.min(16, Math.round(rawTarget))) : 8,
+    model: !rawAi.model || rawAi.model === 'gemini-2.5-flash' ? 'gemini-3.5-flash-lite' : rawAi.model
+  };
   return map;
 }
 
@@ -604,6 +616,24 @@ export async function deleteImage(imageId) {
   await txDone(tx);
 }
 
+export async function deleteImagesBatch(imageIds = []) {
+  const ids = Array.isArray(imageIds) ? imageIds.filter(Boolean) : [];
+  if (ids.length === 0) return;
+  const db = await initDb();
+  const tx = db.transaction(['images', 'rawFiles', 'heicOriginals', 'thumbnails'], 'readwrite');
+  const imgStore = tx.objectStore('images');
+  const rawStore = tx.objectStore('rawFiles');
+  const heicStore = tx.objectStore('heicOriginals');
+  const thumbStore = tx.objectStore('thumbnails');
+  for (const id of ids) {
+    imgStore.delete(id);
+    rawStore.delete(id);
+    heicStore.delete(id);
+    thumbStore.delete(id);
+  }
+  await txDone(tx);
+}
+
 export async function getRawFileBuffer(imageId) {
   const db = await initDb();
   const tx = db.transaction('rawFiles', 'readonly');
@@ -910,8 +940,17 @@ export async function applySupabasePull({
   for (const a of (allocations || [])) allocStore.put(a);
   const setStore = tx.objectStore('sets');
   for (const s of (sets || [])) setStore.put(s);
+  const pendingDelRec = await reqToPromise(metaStore.get('pendingCloudDeleteImages'));
+  const pendingDelIds = new Set(
+    Array.isArray(pendingDelRec?.value)
+      ? pendingDelRec.value.map((d) => (typeof d === 'string' ? d : d?.id)).filter(Boolean)
+      : []
+  );
   const imgStore = tx.objectStore('images');
-  for (const i of (images || [])) imgStore.put(i);
+  for (const i of (images || [])) {
+    if (i?.id && pendingDelIds.has(i.id)) continue;
+    imgStore.put(i);
+  }
   const conStore = tx.objectStore('consents');
   for (const c of (consents || [])) {
     if (!c.pngBuffer) {

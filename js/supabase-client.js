@@ -466,6 +466,93 @@ export async function downloadConsentPngFromSupabaseStorage({ url, anonKey, obje
   });
 }
 
+export async function deleteImagesFromSupabase({
+  url,
+  anonKey,
+  workspaceId = 'default',
+  images = []
+}) {
+  if (!Array.isArray(images) || images.length === 0) {
+    return { deletedIds: [], failedIds: [], storageDeletedCount: 0 };
+  }
+  const baseUrl = String(url || '').trim().replace(/\/+$/, '');
+  const key = String(anonKey || '').trim();
+  if (!baseUrl || !key) throw new Error('Supabase URL and Anon Key are required.');
+
+  const deletedIds = [];
+  const failedIds = [];
+  const storagePathSet = new Set();
+
+  for (const img of images) {
+    const id = img?.id;
+    if (!id) continue;
+    try {
+      const delRowRes = await fetch(
+        `${baseUrl}/rest/v1/aces_images?id=eq.${encodeURIComponent(id)}&workspace_id=eq.${encodeURIComponent(workspaceId)}`,
+        {
+          method: 'DELETE',
+          headers: buildHeaders(key)
+        }
+      );
+      if (delRowRes.ok || delRowRes.status === 404) {
+        deletedIds.push(id);
+      } else {
+        failedIds.push(id);
+      }
+    } catch {
+      failedIds.push(id);
+    }
+
+    const rawPath = resolveImageStoragePath(workspaceId, img);
+    const thumbPath = resolveThumbStoragePath(workspaceId, img);
+    if (rawPath) storagePathSet.add(rawPath);
+    if (thumbPath) storagePathSet.add(thumbPath);
+  }
+
+  let storageDeletedCount = 0;
+  const storagePaths = Array.from(storagePathSet);
+  if (storagePaths.length > 0) {
+    let batchOk = false;
+    try {
+      const batchRes = await fetch(`${baseUrl}/storage/v1/object/aces-originals`, {
+        method: 'DELETE',
+        headers: buildHeaders(key),
+        body: JSON.stringify({ prefixes: storagePaths })
+      });
+      if (batchRes.ok) {
+        batchOk = true;
+        storageDeletedCount += storagePaths.length;
+      }
+    } catch {
+      batchOk = false;
+    }
+
+    if (!batchOk) {
+      for (const objPath of storagePaths) {
+        try {
+          const singleRes = await fetch(
+            `${baseUrl}/storage/v1/object/aces-originals/${encodeStoragePath(objPath)}`,
+            {
+              method: 'DELETE',
+              headers: {
+                apikey: key,
+                Authorization: `Bearer ${key}`
+              }
+            }
+          );
+          if (singleRes.ok || singleRes.status === 404) {
+            storageDeletedCount++;
+          }
+        } catch {
+          // Best-effort single object cleanup
+        }
+      }
+    }
+  }
+
+  return { deletedIds, failedIds, storageDeletedCount };
+}
+
 export async function pullWorkspaceFromSupabase({ url, anonKey, workspaceId = 'default' }) {
   const baseUrl = String(url || '').trim().replace(/\/+$/, '');
   const key = String(anonKey || '').trim();

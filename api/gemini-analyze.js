@@ -53,6 +53,18 @@ const BUCKET_DEFAULT_SUBJECT = {
   PeoplePlan: 'People'
 };
 
+const BUCKET_ALLOWED_SUBJECTS = {
+  FoodDaily: ['DailyObject'],
+  Plants: ['Plant'],
+  Vehicles: ['Vehicle'],
+  Architecture: ['Distant', 'DetailObject', 'Text', 'DailyObject'],
+  TextObjects: ['Text'],
+  Animals: ['Animal'],
+  DistantViews: ['Distant'],
+  DetailObjects: ['DetailObject'],
+  PeoplePlan: ['People', 'PeopleGroup']
+};
+
 function sanitizePromptField(val, maxLen = 120) {
   return String(val ?? '').replace(/[\r\n\t]+/g, ' ').slice(0, maxLen).trim();
 }
@@ -101,7 +113,18 @@ export function buildServerPrompt(setContext = {}, exifSummary = {}) {
     '   - For PeoplePlan: pick "People" for 1 person, "PeopleGroup" for >=2 people.',
     '8. lightingCategory (exact enum): Daylight, Indoor, LowLight, Night, Mixed.',
     '9. Consent check (critical): Set hasIdentifiablePeople=true (plus identifiablePeopleCount >= 1) whenever ANY recognizable human face/person or bystander appears (even in Vehicle, DailyObject, or Street shots). Set hasIdentifiablePets=true if a pet with recognizable features/tag/owner proximity appears.',
-    '10. Quality & Escalation flags: Set needsManualReview=true or borderline=true if blur is Mild, Combined, lighting is ambiguous, architecture subject is unclear, or image looks artificially filtered/cropped.'
+    '10. Quality & Escalation flags: Set needsManualReview=true or borderline=true if blur is Mild, Combined, lighting is ambiguous, architecture subject is unclear, or image looks artificially filtered/cropped.',
+    '11. Subject Fit Check (fitsSetSubject & subjectFitReason): Compare visual content against Set Collection Bucket and Set Subject Category.',
+    '   - CRITICAL: Intentionally blurred photos (Defocus, SubjectMotion, CameraMotion, Combined, Environment, Zoom, Bokeh) where the assigned subject is blurred MUST still have fitsSetSubject=true.',
+    '   - For Architecture, skylines (Distant), facade carvings/glass (DetailObject), architectural signage (Text), and fixtures (DailyObject) ALL have fitsSetSubject=true.',
+    '   - For PeoplePlan, both individual (People) and group (PeopleGroup) shots have fitsSetSubject=true.',
+    '   - Set fitsSetSubject=false ONLY when the photo clearly depicts an unrelated subject (e.g., random floor/ceiling/coffee mug in an Animals or Plants Set) OR is an unusable accidental shot.',
+    '   - If Set Collection Bucket is Unassigned or empty, set fitsSetSubject=!isUnusableGarbage.',
+    '   - Provide a concise subjectFitReason (<= 200 chars).',
+    '12. Quality & Sharpness Scores (0-100 integers):',
+    '   - sharpnessScore: 0 = completely unfocused/smeared, 50 = moderate blur, 85-100 = crisp tack-sharp primary subject (highest for deep-DoF sharp reference photos).',
+    '   - qualityScore: 0 = unusable accidental garbage, 40-65 = weak framing/exposure, 75-100 = strong, well-framed smartphone photo representing either a crisp T/Sharp reference or a useful natural T/Bokeh or F blur variation.',
+    '13. Unusable Frame (isUnusableGarbage): true ONLY for accidental pocket shots, finger blocking lens, solid black/white blown frames, or completely unrecognizable accidental clicks — NEVER true for intentional blur variations.'
   ].join('\n');
 }
 
@@ -205,6 +228,46 @@ export function sanitizeServerAiAnalysis(raw, setContext = {}) {
     flags.add('low_confidence_review');
   }
 
+  const isUnusableGarbage = Boolean(input.isUnusableGarbage);
+  const defaultSharpness = imageType === 'Sharp'
+    ? 88
+    : (tf === 'T' ? 76 : (blurSeverity === 'Mild' ? 52 : (blurSeverity === 'Moderate' ? 35 : 18)));
+  const rawSharp = Number(input.sharpnessScore);
+  const sharpnessScore = Number.isFinite(rawSharp)
+    ? Math.max(0, Math.min(100, Math.round(rawSharp)))
+    : defaultSharpness;
+
+  const defaultQuality = isUnusableGarbage ? 10 : Math.round(55 + confidence * 35);
+  const rawQual = Number(input.qualityScore);
+  const qualityScore = Number.isFinite(rawQual)
+    ? Math.max(0, Math.min(100, Math.round(rawQual)))
+    : defaultQuality;
+
+  let fitsSetSubject = true;
+  if (isUnusableGarbage) {
+    fitsSetSubject = false;
+  } else if (typeof input.fitsSetSubject === 'boolean') {
+    fitsSetSubject = input.fitsSetSubject;
+  } else if (setContext?.collectionBucket && BUCKET_ALLOWED_SUBJECTS[setContext.collectionBucket]) {
+    const allowed = BUCKET_ALLOWED_SUBJECTS[setContext.collectionBucket];
+    if (
+      collectionBucket !== setContext.collectionBucket &&
+      clientSubject &&
+      !allowed.includes(clientSubject) &&
+      confidence >= 0.72
+    ) {
+      fitsSetSubject = false;
+    }
+  }
+
+  const defaultFitReason = isUnusableGarbage
+    ? 'Unusable accidental or obstructed frame.'
+    : (fitsSetSubject ? 'Matches assigned set subject.' : 'Detected subject does not match assigned set category.');
+  const subjectFitReason = sanitizePromptField(input.subjectFitReason || defaultFitReason, 200);
+
+  if (!fitsSetSubject) flags.add('off_subject_mismatch');
+  if (isUnusableGarbage) flags.add('unusable_frame');
+
   const rationale = sanitizePromptField(input.rationale || 'AI classification complete. Verify tags in Split Review.', 400);
 
   return {
@@ -224,6 +287,11 @@ export function sanitizeServerAiAnalysis(raw, setContext = {}) {
     needsManualReview,
     borderline,
     confidence,
+    fitsSetSubject,
+    subjectFitReason,
+    sharpnessScore,
+    qualityScore,
+    isUnusableGarbage,
     complianceFlags: Array.from(flags),
     rationale
   };
@@ -248,6 +316,11 @@ const RESPONSE_SCHEMA = {
     'needsManualReview',
     'borderline',
     'confidence',
+    'fitsSetSubject',
+    'subjectFitReason',
+    'sharpnessScore',
+    'qualityScore',
+    'isUnusableGarbage',
     'complianceFlags',
     'rationale'
   ],
@@ -268,6 +341,11 @@ const RESPONSE_SCHEMA = {
     needsManualReview: { type: 'BOOLEAN' },
     borderline: { type: 'BOOLEAN' },
     confidence: { type: 'NUMBER' },
+    fitsSetSubject: { type: 'BOOLEAN' },
+    subjectFitReason: { type: 'STRING' },
+    sharpnessScore: { type: 'INTEGER' },
+    qualityScore: { type: 'INTEGER' },
+    isUnusableGarbage: { type: 'BOOLEAN' },
     complianceFlags: { type: 'ARRAY', items: { type: 'STRING' } },
     rationale: { type: 'STRING' }
   }

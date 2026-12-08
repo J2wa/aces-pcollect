@@ -125,6 +125,46 @@ export function validateAndNormalizeAiResult(rawResult, setContext = {}, _exifSu
     flags.add('low_confidence_review');
   }
 
+  const isUnusableGarbage = Boolean(input.isUnusableGarbage);
+  const defaultSharpness = imageType === 'Sharp'
+    ? 88
+    : (tf === 'T' ? 76 : (blurSeverity === 'Mild' ? 52 : (blurSeverity === 'Moderate' ? 35 : 18)));
+  const rawSharp = Number(input.sharpnessScore);
+  const sharpnessScore = Number.isFinite(rawSharp)
+    ? Math.max(0, Math.min(100, Math.round(rawSharp)))
+    : defaultSharpness;
+
+  const defaultQuality = isUnusableGarbage ? 10 : Math.round(55 + confidence * 35);
+  const rawQual = Number(input.qualityScore);
+  const qualityScore = Number.isFinite(rawQual)
+    ? Math.max(0, Math.min(100, Math.round(rawQual)))
+    : defaultQuality;
+
+  let fitsSetSubject = true;
+  if (isUnusableGarbage) {
+    fitsSetSubject = false;
+  } else if (typeof input.fitsSetSubject === 'boolean') {
+    fitsSetSubject = input.fitsSetSubject;
+  } else if (setContext?.collectionBucket && BUCKET_MAP[setContext.collectionBucket]) {
+    const allowed = BUCKET_MAP[setContext.collectionBucket].allowedSubjects || [];
+    if (
+      collectionBucket !== setContext.collectionBucket &&
+      clientSubject &&
+      !allowed.includes(clientSubject) &&
+      confidence >= 0.72
+    ) {
+      fitsSetSubject = false;
+    }
+  }
+
+  const defaultFitReason = isUnusableGarbage
+    ? 'Unusable accidental or obstructed frame.'
+    : (fitsSetSubject ? 'Matches assigned set subject.' : 'Detected subject does not match assigned set category.');
+  const subjectFitReason = String(input.subjectFitReason || defaultFitReason).trim().slice(0, 200);
+
+  if (!fitsSetSubject) flags.add('off_subject_mismatch');
+  if (isUnusableGarbage) flags.add('unusable_frame');
+
   return {
     tf,
     imageType,
@@ -142,6 +182,11 @@ export function validateAndNormalizeAiResult(rawResult, setContext = {}, _exifSu
     needsManualReview,
     borderline,
     confidence,
+    fitsSetSubject,
+    subjectFitReason,
+    sharpnessScore,
+    qualityScore,
+    isUnusableGarbage,
     complianceFlags: Array.from(flags),
     rationale: String(input.rationale || 'AI classification applied — verify in Split Review.').slice(0, 400)
   };

@@ -1,4 +1,4 @@
-const CACHE_NAME = 'blur-organizer-v7';
+const CACHE_NAME = 'blur-organizer-v8';
 const CORE_ASSETS = [
   './',
   './index.html',
@@ -14,6 +14,7 @@ const CORE_ASSETS = [
   './js/aces-logo.js',
   './js/admin-auth-client.js',
   './js/app.js',
+  './js/batch-curator.js',
   './js/collector-workflow.js',
   './js/constants.js',
   './js/coordinator.js',

@@ -1,4 +1,4 @@
-const CACHE_NAME = 'blur-organizer-v3';
+const CACHE_NAME = 'blur-organizer-v4';
 const CORE_ASSETS = [
   './',
   './index.html',
@@ -26,6 +26,7 @@ const CORE_ASSETS = [
   './js/consent-pad.js',
   './js/ui-helpers.js',
   './js/supabase-client.js',
+  './js/gemini-client.js',
   './js/offline-status.js',
   './js/shooting-guide.js'
 ];

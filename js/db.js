@@ -205,13 +205,20 @@ export async function getMeta() {
     activeReviewerId: 'Reviewer-1',
     activeCollectorId: 'Collector-1',
     activeSession: null,
-    sessionHistory: []
+    sessionHistory: [],
+    aiConfig: { autoCheckOnImport: false, model: 'gemini-2.5-flash' },
+    pendingQaUploadSessionIds: []
   };
   for (const row of rows) {
     map[row.key] = row.value;
   }
   if (!Array.isArray(map.usedSetIds)) map.usedSetIds = [];
   if (!Array.isArray(map.retiredSetIds)) map.retiredSetIds = [];
+  if (!Array.isArray(map.sessionHistory)) map.sessionHistory = [];
+  if (!Array.isArray(map.pendingQaUploadSessionIds)) map.pendingQaUploadSessionIds = [];
+  if (!map.aiConfig || typeof map.aiConfig !== 'object') {
+    map.aiConfig = { autoCheckOnImport: false, model: 'gemini-2.5-flash' };
+  }
   return map;
 }
 
@@ -831,6 +838,18 @@ export async function restoreVerifiedBatchBackup(verified) {
   await txDone(tx);
 }
 
+export async function saveRawFileAndThumb({ imageId, rawBuffer, thumbnailDataUrl }) {
+  const db = await initDb();
+  const tx = db.transaction(['rawFiles', 'thumbnails'], 'readwrite');
+  if (rawBuffer) {
+    tx.objectStore('rawFiles').put({ id: imageId, buffer: rawBuffer });
+  }
+  if (thumbnailDataUrl) {
+    tx.objectStore('thumbnails').put({ id: imageId, dataUrl: thumbnailDataUrl });
+  }
+  await txDone(tx);
+}
+
 export async function applySupabasePull({
   workspace,
   devices,
@@ -847,7 +866,26 @@ export async function applySupabasePull({
     'readwrite'
   );
   const metaStore = tx.objectStore('meta');
-  if (workspace?.campaign) metaStore.put({ key: 'campaign', value: workspace.campaign });
+  if (workspace?.campaign) {
+    const cleanCampaign = { ...workspace.campaign };
+    const remoteSessions = Array.isArray(cleanCampaign.sessionHistory) ? cleanCampaign.sessionHistory : [];
+    delete cleanCampaign.sessionHistory;
+    metaStore.put({ key: 'campaign', value: cleanCampaign });
+
+    if (remoteSessions.length > 0) {
+      const curHist = await reqToPromise(metaStore.get('sessionHistory'));
+      const mergedById = new Map((curHist?.value || []).map((s) => [s.id, s]));
+      for (const rs of remoteSessions) {
+        if (!rs?.id) continue;
+        const local = mergedById.get(rs.id);
+        mergedById.set(rs.id, local ? { ...rs, ...local, uploadedForQa: Boolean(local.uploadedForQa || rs.uploadedForQa), uploadedForQaAt: local.uploadedForQaAt || rs.uploadedForQaAt } : rs);
+      }
+      const combined = Array.from(mergedById.values())
+        .sort((a, b) => String(b.endedAt || b.startedAt || '').localeCompare(String(a.endedAt || a.startedAt || '')))
+        .slice(0, 60);
+      metaStore.put({ key: 'sessionHistory', value: combined });
+    }
+  }
   if (workspace?.governance) metaStore.put({ key: 'governance', value: workspace.governance });
   if (Array.isArray(workspace?.used_set_ids)) {
     const cur = await reqToPromise(metaStore.get('usedSetIds'));
@@ -871,7 +909,16 @@ export async function applySupabasePull({
   const imgStore = tx.objectStore('images');
   for (const i of (images || [])) imgStore.put(i);
   const conStore = tx.objectStore('consents');
-  for (const c of (consents || [])) conStore.put(c);
+  for (const c of (consents || [])) {
+    if (!c.pngBuffer) {
+      const existing = await reqToPromise(conStore.get(c.id));
+      if (existing?.pngBuffer) {
+        conStore.put({ ...c, pngBuffer: existing.pngBuffer });
+        continue;
+      }
+    }
+    conStore.put(c);
+  }
   const revStore = tx.objectStore('deliveryRevisions');
   for (const r of (deliveryRevisions || [])) revStore.put(r);
   const confStore = tx.objectStore('conflicts');

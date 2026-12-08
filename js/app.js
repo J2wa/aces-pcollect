@@ -40,6 +40,11 @@ import {
   verifyDesktopEncryptedArchive
 } from './exporter.js';
 import {
+  analyzeImageWithGemini,
+  applyAiResultToImageRecord,
+  createAiPreviewBase64
+} from './gemini-client.js';
+import {
   allocateNextSetId,
   computeSetFolderName,
   computeSetImageNames,
@@ -56,6 +61,7 @@ import { inspectOfflineCapabilities } from './offline-status.js';
 import { computeQuotaMetrics } from './quotas.js';
 import { buildShootingGuideHtml } from './shooting-guide.js';
 import {
+  downloadOriginalFromSupabaseStorage,
   fetchPublicVercelConfig,
   pullWorkspaceFromSupabase,
   pushWorkspaceToSupabase,
@@ -74,12 +80,13 @@ import {
 import { buildDeliveryManifestXlsx } from './xlsx-writer.js';
 
 const state = {
-  tab: 'sets', // 'sets' | 'new-set' | 'quotas' | 'devices-export'
+  tab: 'dashboard', // 'dashboard' | 'sets' | 'new-set' | 'quotas' | 'devices-export'
   exportSubTab: 'coordinator', // 'coordinator' | 'devices' | 'delivery' | 'supabase'
   activeSetId: null,
   setSearch: '',
   setFilter: 'all',
   photoFilter: 'all',
+  qaQueueFilter: 'awaiting',
   newSetDraft: {
     collectionBucket: 'FoodDaily',
     subjectCategory: 'DailyObject',
@@ -100,6 +107,11 @@ const state = {
   exportSelectInitialized: false,
   offlineStatus: null,
   supabaseTestResult: null,
+  geminiServerEnabled: false,
+  geminiModel: 'gemini-2.5-flash',
+  aiBusy: false,
+  aiProgressText: '',
+  uploadingSession: false,
   reviewPane: {
     expanded: true,
     leftId: null,
@@ -256,7 +268,9 @@ function openModal(html) {
 function render() {
   updatePreflightBanner();
   clearReviewObjectUrls();
-  if (state.tab === 'sets') {
+  if (state.tab === 'dashboard') {
+    renderDashboardView();
+  } else if (state.tab === 'sets') {
     if (state.activeSetId && state.sets.some((s) => s.setId === state.activeSetId)) {
       renderSetWorkspace(state.activeSetId);
     } else {
@@ -270,6 +284,620 @@ function render() {
   } else if (state.tab === 'devices-export') {
     renderDevicesAndExportView();
   }
+}
+
+/* ============================================================================
+ * QA SESSION AUTO-UPLOAD, REMOTE STORAGE & GEMINI AI HELPERS
+ * ========================================================================== */
+let qaRetryInFlight = false;
+
+async function syncSessionUploadState(sessionRecord, { uploadOriginals = true } = {}) {
+  const nowIso = new Date().toISOString();
+  const sessionId = sessionRecord?.id;
+  const setIds = Array.isArray(sessionRecord?.setIds) ? sessionRecord.setIds : [];
+  const setIdSet = new Set(setIds);
+
+  // Stamp non-superseded session images as submitted for QA (preserve human QA workflow)
+  const localImgsById = new Map(state.images.map((i) => [i.id, i]));
+  const sessionImgs = state.images.filter((i) => setIdSet.has(i.setId) && !isImageSuperseded(i));
+  const stampedSessionImgs = sessionImgs.map((img) => ({
+    ...img,
+    sessionId,
+    submittedForQaAt: img.submittedForQaAt || nowIso,
+    qaStatus: img.qaStatus || img.qcStatus === 'Pass' ? (img.qaStatus || 'Awaiting QA') : 'Awaiting QA'
+  }));
+  if (stampedSessionImgs.length > 0) {
+    await db.updateImagesBatch(stampedSessionImgs);
+    for (const u of stampedSessionImgs) localImgsById.set(u.id, u);
+  }
+
+  const updateMetaSessionAndQueue = async (patch, queueAction) => {
+    const freshMeta = await db.getMeta();
+    const curHistory = Array.isArray(freshMeta.sessionHistory) ? [...freshMeta.sessionHistory] : [];
+    const idx = curHistory.findIndex((s) => s.id === sessionId);
+    if (idx >= 0) {
+      curHistory[idx] = { ...curHistory[idx], ...patch };
+    } else if (sessionRecord) {
+      curHistory.unshift({ ...sessionRecord, ...patch });
+    }
+    await db.setMetaKey('sessionHistory', curHistory.slice(0, 50));
+
+    const curQueue = new Set(freshMeta.pendingQaUploadSessionIds || []);
+    if (queueAction === 'enqueue' && sessionId) curQueue.add(sessionId);
+    if (queueAction === 'dequeue' && sessionId) curQueue.delete(sessionId);
+    await db.setMetaKey('pendingQaUploadSessionIds', Array.from(curQueue));
+    await refreshData();
+    return curHistory;
+  };
+
+  const supaCfg = state.meta?.supabaseConfig || {};
+  if (!supaCfg.url || !supaCfg.anonKey) {
+    await updateMetaSessionAndQueue({ uploadStatus: 'Supabase Not Configured', uploadedForQa: false }, 'enqueue');
+    return { ok: false, queued: true, reason: 'Supabase credentials are not configured yet' };
+  }
+
+  if (typeof navigator !== 'undefined' && !navigator.onLine) {
+    await updateMetaSessionAndQueue({ uploadStatus: 'Queued Offline', uploadedForQa: false }, 'enqueue');
+    return { ok: false, queued: true, reason: 'Offline — queued for automatic upload once online' };
+  }
+
+  const optimHistory = (state.meta?.sessionHistory || []).map((s) => (
+    s.id === sessionId
+      ? { ...s, uploadedForQa: true, uploadedForQaAt: nowIso, uploadStatus: 'Uploaded for QA' }
+      : s
+  ));
+  if (!optimHistory.some((s) => s.id === sessionId) && sessionRecord) {
+    optimHistory.unshift({ ...sessionRecord, uploadedForQa: true, uploadedForQaAt: nowIso, uploadStatus: 'Uploaded for QA' });
+  }
+
+  try {
+    const rawMap = uploadOriginals && stampedSessionImgs.length > 0
+      ? await db.getRawFilesMap(stampedSessionImgs.map((i) => i.id))
+      : new Map();
+    const allImagesNow = Array.from(localImgsById.values());
+
+    const res = await pushWorkspaceToSupabase({
+      url: supaCfg.url,
+      anonKey: supaCfg.anonKey,
+      workspaceId: supaCfg.workspaceId || 'default',
+      campaign: state.meta?.campaign,
+      governance: state.meta?.governance,
+      meta: state.meta,
+      devices: state.devices,
+      allocations: state.allocations,
+      sets: setIds.length > 0 ? state.sets : [],
+      images: setIds.length > 0 ? allImagesNow : [],
+      consents: setIds.length > 0 ? state.consents : [],
+      deliveryRevisions: state.deliveryRevisions,
+      conflicts: state.conflicts,
+      sessionHistory: optimHistory.slice(0, 50),
+      rawBuffersByImageId: rawMap,
+      uploadOriginals,
+      uploadConsents: uploadOriginals,
+      onlySetIds: setIds.length > 0 ? setIds : null,
+      strictStorage: Boolean(uploadOriginals && rawMap.size > 0)
+    });
+
+    // Save storagePath back into local IndexedDB image & consent records
+    const storagePathEntries = Object.entries(res.storagePathsByImageId || {});
+    if (storagePathEntries.length > 0) {
+      const pathUpdates = [];
+      for (const [imgId, storagePath] of storagePathEntries) {
+        const cur = localImgsById.get(imgId);
+        if (cur) {
+          pathUpdates.push({
+            ...cur,
+            storagePath,
+            uploadedForQaAt: res.syncedAt
+          });
+        }
+      }
+      if (pathUpdates.length > 0) await db.updateImagesBatch(pathUpdates);
+    }
+
+    const consentPathEntries = Object.entries(res.consentPathsById || {});
+    if (consentPathEntries.length > 0) {
+      const conById = new Map(state.consents.map((c) => [c.id, c]));
+      for (const [cid, pngStoragePath] of consentPathEntries) {
+        const cObj = conById.get(cid);
+        if (cObj) await db.saveConsent({ ...cObj, pngStoragePath });
+      }
+    }
+
+    await updateMetaSessionAndQueue({
+      uploadedForQa: true,
+      uploadedForQaAt: res.syncedAt,
+      uploadStatus: 'Uploaded for QA',
+      storageUploaded: res.storageUploaded,
+      uploadError: null
+    }, 'dequeue');
+
+    return { ok: true, ...res };
+  } catch (err) {
+    await updateMetaSessionAndQueue({
+      uploadedForQa: false,
+      uploadStatus: 'Retry Needed',
+      uploadError: err?.message || 'Upload error'
+    }, 'enqueue');
+    return { ok: false, queued: true, reason: err?.message || 'Upload failed' };
+  }
+}
+
+async function retryPendingQaUploads({ silent = false } = {}) {
+  if (qaRetryInFlight) return;
+  const pendingIds = Array.isArray(state.meta?.pendingQaUploadSessionIds)
+    ? [...state.meta.pendingQaUploadSessionIds]
+    : [];
+  const supaCfg = state.meta?.supabaseConfig || {};
+  if (pendingIds.length === 0 || !supaCfg.url || !supaCfg.anonKey) return;
+  if (typeof navigator !== 'undefined' && !navigator.onLine) return;
+
+  qaRetryInFlight = true;
+  let uploadedCount = 0;
+  try {
+    const historyById = new Map((state.meta?.sessionHistory || []).map((s) => [s.id, s]));
+    for (const sid of pendingIds) {
+      const sess = historyById.get(sid);
+      if (!sess) {
+        const cur = new Set(state.meta?.pendingQaUploadSessionIds || []);
+        cur.delete(sid);
+        await db.setMetaKey('pendingQaUploadSessionIds', Array.from(cur));
+        await refreshData();
+        continue;
+      }
+      const res = await syncSessionUploadState(sess, { uploadOriginals: true });
+      if (res.ok) uploadedCount++;
+    }
+    if (uploadedCount > 0) {
+      showToast(`Auto-uploaded ${uploadedCount} queued session(s) to Supabase for QA Review.`, 'pass', 4500);
+      render();
+    } else if (!silent) {
+      showToast('Queued QA uploads still waiting — check Supabase or network status.', 'warn');
+    }
+  } finally {
+    qaRetryInFlight = false;
+  }
+}
+
+async function ensureLocalOriginalBuffer(img) {
+  if (!img?.id) return null;
+  let buf = await db.getRawFileBuffer(img.id);
+  if (buf) return buf;
+
+  const supaCfg = state.meta?.supabaseConfig || {};
+  if (img.storagePath && supaCfg.url && supaCfg.anonKey && navigator.onLine) {
+    buf = await downloadOriginalFromSupabaseStorage({
+      url: supaCfg.url,
+      anonKey: supaCfg.anonKey,
+      objectPath: img.storagePath
+    });
+    if (buf) {
+      let thumbUrl = state.thumbnails.get(img.id) || null;
+      if (!thumbUrl && img.exif?.format !== 'HEIC') {
+        thumbUrl = await createUiThumbnail(buf, 'image/jpeg').catch(() => null);
+      }
+      await db.saveRawFileAndThumb({ imageId: img.id, rawBuffer: buf, thumbnailDataUrl: thumbUrl });
+      if (thumbUrl) state.thumbnails.set(img.id, thumbUrl);
+      return buf;
+    }
+  }
+  return null;
+}
+
+async function runGeminiCheckOnImage(set, img, { silent = false } = {}) {
+  if (!img) return { ok: false, error: 'Image missing.' };
+  state.aiBusy = true;
+  try {
+    const buf = await ensureLocalOriginalBuffer(img);
+    if (!buf) {
+      if (!silent) showToast('Original binary unavailable locally or in Supabase Storage.', 'warn');
+      return { ok: false, error: 'Original binary unavailable.' };
+    }
+
+    const preview = await createAiPreviewBase64(buf, img.exif?.format === 'HEIC' ? 'image/heic' : 'image/jpeg', 1024);
+    const aiRes = await analyzeImageWithGemini({
+      imageBase64: preview.base64,
+      mimeType: preview.mimeType,
+      setContext: set || {},
+      exifSummary: img.exif || {},
+      model: state.meta?.aiConfig?.model || state.geminiModel || 'gemini-2.5-flash'
+    });
+
+    const updated = applyAiResultToImageRecord(set, img, aiRes, { overwriteManual: true, model: aiRes.model });
+    await db.updateImage(updated);
+    await refreshData();
+
+    if (!silent) {
+      const confPct = Math.round((Number(updated.aiAnalysis?.confidence) || 0.75) * 100);
+      showToast(
+        `Gemini AI: ${updated.tf}_${updated.imageType}${updated.bokehStrength ? '_' + updated.bokehStrength : ''} (${confPct}% confidence)${updated.aiAnalysis?.needsManualReview ? ' — Flagged for Review' : ''}`,
+        updated.aiAnalysis?.needsManualReview ? 'warn' : 'pass',
+        4000
+      );
+    }
+    return { ok: true, image: updated };
+  } catch (err) {
+    if (err?.configured === false) {
+      state.geminiServerEnabled = false;
+      if (!silent) {
+        showToast('Gemini AI not configured on server: set GEMINI_API_KEY in Vercel Environment Variables.', 'warn', 5500);
+      }
+      return { ok: false, configured: false, error: err.message };
+    }
+    if (!silent) showToast(`Gemini AI check failed: ${err.message}`, 'danger', 4500);
+    return { ok: false, error: err.message };
+  } finally {
+    state.aiBusy = false;
+  }
+}
+
+async function runGeminiCheckBatch(items, { label = 'Batch' } = {}) {
+  if (!items || items.length === 0) {
+    showToast('No eligible photos to check with Gemini AI.', 'info');
+    return;
+  }
+  state.aiBusy = true;
+  let checked = 0;
+  let flagged = 0;
+  let unconfigured = false;
+
+  try {
+    for (const { set, img } of items) {
+      const res = await runGeminiCheckOnImage(set, img, { silent: true });
+      if (res.configured === false) {
+        unconfigured = true;
+        break;
+      }
+      if (res.ok) {
+        checked++;
+        if (res.image?.aiAnalysis?.needsManualReview) flagged++;
+      }
+    }
+  } finally {
+    state.aiBusy = false;
+  }
+
+  await refreshData();
+  if (unconfigured) {
+    showToast('Gemini AI requires GEMINI_API_KEY in Vercel Environment Variables.', 'warn', 5500);
+  } else {
+    showToast(
+      `Gemini AI checked ${checked}/${items.length} photo(s) in ${label}${flagged > 0 ? ` (${flagged} flagged for manual QA)` : ''}.`,
+      flagged > 0 ? 'warn' : 'pass',
+      4500
+    );
+  }
+}
+
+/* ============================================================================
+ * VIEW 0: OPERATIONS & QA DASHBOARD
+ * ========================================================================== */
+function renderDashboardView() {
+  const campaign = state.meta?.campaign || {};
+  const supaCfg = state.meta?.supabaseConfig || {};
+  const supaConfigured = Boolean(supaCfg.url && supaCfg.anonKey);
+  const pendingIds = state.meta?.pendingQaUploadSessionIds || [];
+  const sessions = state.meta?.sessionHistory || [];
+
+  const metrics = computeQuotaMetrics({
+    sets: state.sets,
+    images: state.images,
+    devices: state.devices,
+    allocations: state.allocations,
+    deliveryRevisions: state.deliveryRevisions,
+    campaign,
+    zoomPct: state.meta?.zoomTargetPct || 10,
+    mode: state.meta?.quotaMode || 'batch',
+    approvalBasis: state.meta?.approvalBasis || 'all_eligible'
+  });
+
+  const setMap = new Map(state.sets.map((s) => [s.setId, s]));
+  const activeImages = state.images.filter((i) => !isImageSuperseded(i) && !i.isTestFixture && setMap.has(i.setId));
+  const aiCheckedCount = activeImages.filter((i) => Boolean(i.aiAnalysis)).length;
+  const aiFlaggedItems = activeImages.filter((i) => Boolean(i.aiAnalysis?.needsManualReview));
+  const awaitingQaItems = activeImages.filter((i) => !isImageRejectedOrHeld(i) && i.qaStatus !== 'Internally Approved' && i.qcStatus !== 'Pass' && i.qcStatus !== 'Double-Reviewed');
+  const secondReviewItems = activeImages.filter((i) => !getSecondReviewState(i).resolved);
+  const reshootOrHoldItems = activeImages.filter((i) => isImageRejectedOrHeld(i));
+  const uncheckedJpgItems = activeImages
+    .filter((i) => !i.aiAnalysis && (i.exif?.format === 'JPEG' || i.storagePath))
+    .map((img) => ({ set: setMap.get(img.setId), img }));
+
+  const filterKey = state.qaQueueFilter || 'awaiting';
+  let queueItems = awaitingQaItems;
+  if (filterKey === 'ai-flagged') queueItems = aiFlaggedItems;
+  else if (filterKey === 'second') queueItems = secondReviewItems;
+  else if (filterKey === 'reshoot') queueItems = reshootOrHoldItems;
+
+  const topShortfalls = [...metrics.bucketRows]
+    .sort((a, b) => b.remaining - a.remaining)
+    .slice(0, 5);
+  const uploadedSessionsCount = sessions.filter((s) => s.uploadedForQa).length;
+  const progressPct = metrics.totalTarget > 0
+    ? Math.min(100, Number(((metrics.totalImages / metrics.totalTarget) * 100).toFixed(2)))
+    : 0;
+  const acceptText = metrics.pipeline.clientAcceptancePct !== null
+    ? `${metrics.pipeline.clientAcceptancePct}%`
+    : '—';
+
+  viewRoot.innerHTML = `
+    ${renderSessionHeroOrActiveBarHtml()}
+
+    ${pendingIds.length > 0 ? `
+      <section class="preflight-banner" style="background: #FEF3C7; border-color: #F59E0B; color: #92400E;">
+        <div class="preflight-body">
+          <strong>Pending QA Upload Queue (${pendingIds.length} session${pendingIds.length === 1 ? '' : 's'}):</strong>
+          Queued locally so raw originals and consent PNGs are never lost. Upload automatically resumes when online.
+        </div>
+        <button id="btn-dash-retry-qa" class="btn btn-warn btn-sm" type="button">Retry Upload Now</button>
+      </section>
+    ` : ''}
+
+    <div class="card">
+      <div class="section-header">
+        <div>
+          <h2 class="section-title">ACES Operations &amp; QA Dashboard</h2>
+          <p class="section-subtitle">
+            Campaign <span class="mono">${esc(campaign.batchLabel || 'Batch 1')}</span>
+            • Basis: <strong>${esc(metrics.approvalBasis)}</strong>
+            ${campaign.lastMergedAt ? `• Last synced ${esc(formatShortDate(campaign.lastMergedAt))}` : ''}
+          </p>
+        </div>
+        <div class="row-gap">
+          <button id="btn-dash-sync-pull" class="btn btn-secondary btn-sm" type="button" ${supaConfigured ? '' : 'disabled'}>Pull Cloud QA</button>
+          <button id="btn-dash-open-quotas" class="btn btn-secondary btn-sm" type="button">Full Quotas</button>
+        </div>
+      </div>
+
+      <div class="dash-kpi-grid">
+        <div class="dash-kpi-card">
+          <div class="dash-kpi-label">Campaign Target</div>
+          <div class="dash-kpi-val">${metrics.totalImages.toLocaleString()} <span style="font-size:0.82rem; font-weight:600; color:var(--ink-muted);">/ ${metrics.totalTarget.toLocaleString()}</span></div>
+          <div class="progress-track"><div class="progress-fill ${progressPct >= 95 ? 'pass' : ''}" style="width:${Math.max(2, progressPct)}%"></div></div>
+          <div class="dash-kpi-sub">${progressPct}% complete across ${metrics.totalSets} Set(s)</div>
+        </div>
+
+        <div class="dash-kpi-card">
+          <div class="dash-kpi-label">Daily Pace</div>
+          <div class="dash-kpi-val">${metrics.campaignPace.requiredDailyPace.toLocaleString()}<span style="font-size:0.78rem; font-weight:600; color:var(--ink-muted);">/day</span></div>
+          <div class="dash-kpi-sub">Baseline ${metrics.campaignPace.startingDailyPace.toLocaleString()}/day • ${metrics.campaignPace.remainingDays} day(s) left</div>
+        </div>
+
+        <div class="dash-kpi-card">
+          <div class="dash-kpi-label">QA Review Queue</div>
+          <div class="dash-kpi-val">${metrics.pipeline.awaitingQa.toLocaleString()}</div>
+          <div class="dash-kpi-sub">${secondReviewItems.length} 2nd-review • ${metrics.pipeline.reshoot} reshoot/hold</div>
+        </div>
+
+        <div class="dash-kpi-card">
+          <div class="dash-kpi-label">Gemini AI Triage</div>
+          <div class="dash-kpi-val">${aiCheckedCount}<span style="font-size:0.82rem; font-weight:600; color:var(--ink-muted);"> / ${activeImages.length}</span></div>
+          <div class="dash-kpi-sub">
+            <span class="badge ${state.geminiServerEnabled ? 'badge-ai' : 'badge-warn'}">${state.geminiServerEnabled ? 'AI Ready' : 'Key Needed'}</span>
+            ${aiFlaggedItems.length > 0 ? `• ${aiFlaggedItems.length} flagged` : ''}
+          </div>
+        </div>
+
+        <div class="dash-kpi-card">
+          <div class="dash-kpi-label">Client Acceptance</div>
+          <div class="dash-kpi-val">${acceptText}</div>
+          <div class="dash-kpi-sub">Target ≥98% • ${metrics.pipeline.internallyApproved} internally approved</div>
+        </div>
+
+        <div class="dash-kpi-card">
+          <div class="dash-kpi-label">Sessions &amp; Cloud</div>
+          <div class="dash-kpi-val">${uploadedSessionsCount}<span style="font-size:0.82rem; font-weight:600; color:var(--ink-muted);"> / ${sessions.length}</span></div>
+          <div class="dash-kpi-sub">${supaConfigured ? (state.supabaseTestResult?.status || 'Supabase Linked') : 'Configure Supabase'}</div>
+        </div>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="section-header">
+        <div>
+          <h2 class="section-title">QA Review Queue (${queueItems.length})</h2>
+          <p class="section-subtitle">Auto-uploaded session photos awaiting human QA or flagged by Gemini Vision</p>
+        </div>
+        <div class="row-gap">
+          <button id="btn-dash-ai-batch" class="btn btn-primary btn-sm" type="button" ${uncheckedJpgItems.length === 0 || state.aiBusy ? 'disabled' : ''}>
+            ${state.aiBusy ? 'AI Checking…' : `AI Check Unchecked (${Math.min(12, uncheckedJpgItems.length)})`}
+          </button>
+        </div>
+      </div>
+
+      <div class="filter-row" style="margin-bottom: 10px;">
+        ${[
+          ['awaiting', `Awaiting QA (${awaitingQaItems.length})`],
+          ['ai-flagged', `AI Flagged (${aiFlaggedItems.length})`],
+          ['second', `2nd Review (${secondReviewItems.length})`],
+          ['reshoot', `Reshoot / Hold (${reshootOrHoldItems.length})`]
+        ].map(([k, lbl]) => `
+          <button class="pill-btn ${filterKey === k ? 'active' : ''}" type="button" data-dash-qa-filter="${k}">${esc(lbl)}</button>
+        `).join('')}
+      </div>
+
+      ${queueItems.length === 0 ? `
+        <div class="empty-state" style="padding: 20px 12px;">
+          <p style="margin:0; font-weight:600;">No photos in this QA queue</p>
+          <p style="margin:4px 0 0; font-size:0.8rem;">Start a session to capture photos, or click <strong>Pull Cloud QA</strong> to load remote submissions.</p>
+        </div>
+      ` : `
+        <div class="qa-queue-list">
+          ${queueItems.slice(0, 15).map((img) => {
+            const set = setMap.get(img.setId);
+            const folder = computeSetFolderName(set);
+            const thumb = state.thumbnails.get(img.id);
+            const ai = img.aiAnalysis;
+            return `
+              <div class="qa-queue-row">
+                <div class="qa-queue-row-main">
+                  ${thumb
+                    ? `<img class="qa-queue-thumb" src="${thumb}" alt="${esc(img.originalFileName)}">`
+                    : `<div class="qa-queue-thumb">${img.storagePath ? 'CLOUD' : esc(img.exif?.format || 'JPG')}</div>`
+                  }
+                  <div style="min-width:0;">
+                    <div class="mono" style="font-weight:700; font-size:0.84rem; word-break:break-all;">${esc(folder)} / ${esc(img.originalFileName)}</div>
+                    <div class="row-gap" style="margin-top:4px;">
+                      <span class="badge badge-info">${esc(img.tf || '?')}_${esc(img.imageType || 'Untagged')}</span>
+                      <span class="badge ${img.qaStatus === 'Internally Approved' ? 'badge-pass' : (isImageRejectedOrHeld(img) ? 'badge-danger' : 'badge-warn')}">${esc(img.qaStatus || 'Awaiting QA')}</span>
+                      ${ai ? `<span class="badge ${ai.needsManualReview ? 'badge-warn' : 'badge-ai'}">AI ${Math.round((Number(ai.confidence) || 0.75) * 100)}%${ai.needsManualReview ? ' · Flag' : ''}</span>` : ''}
+                      ${img.storagePath ? '<span class="badge badge-pass">In Storage</span>' : ''}
+                    </div>
+                  </div>
+                </div>
+                <div class="row-gap">
+                  <button class="btn btn-primary btn-sm" type="button" data-dash-open-loupe="${esc(img.setId)}" data-dash-img-id="${esc(img.id)}">Open in Split Loupe</button>
+                </div>
+              </div>
+            `;
+          }).join('')}
+        </div>
+      `}
+    </div>
+
+    <div class="card">
+      <div class="section-header">
+        <div>
+          <h2 class="section-title">Recent Collection Sessions</h2>
+          <p class="section-subtitle">Auto-submitted to Supabase when ending a session (or queued offline)</p>
+        </div>
+      </div>
+
+      ${sessions.length === 0 ? `
+        <div class="empty-state" style="padding: 18px 12px;">
+          <p style="margin:0; font-weight:600;">No closed sessions yet</p>
+          <p style="margin:4px 0 0; font-size:0.8rem;">Tap <strong>Start Collection Session</strong> above to log your first session.</p>
+        </div>
+      ` : `
+        <div class="stack-sm">
+          ${sessions.slice(0, 8).map((s) => `
+            <div class="session-history-row">
+              <div>
+                <div style="font-weight:700; font-size:0.86rem;">
+                  ${esc(s.collectorId)} • <span class="mono">${esc(s.deviceId)}</span> • ${esc(BUCKET_MAP[s.collectionBucket]?.label || s.collectionBucket)}
+                </div>
+                <div style="font-size:0.76rem; color:var(--ink-secondary); margin-top:2px;">
+                  ${Number(s.setCount) || 0} Set(s) • ${Number(s.imageCount) || 0} Photo(s) • Ended ${esc(formatShortDate(s.endedAt || s.startedAt))}
+                </div>
+              </div>
+              <div class="row-gap">
+                <span class="badge ${s.uploadedForQa ? 'badge-pass' : (s.uploadStatus === 'Retry Needed' ? 'badge-danger' : 'badge-warn')}">
+                  ${esc(s.uploadedForQa ? 'Uploaded for QA' : (s.uploadStatus || 'Local Only'))}
+                </span>
+                ${!s.uploadedForQa ? `<button class="btn btn-secondary btn-sm" type="button" data-dash-upload-session="${esc(s.id)}">Upload Now</button>` : ''}
+              </div>
+            </div>
+          `).join('')}
+        </div>
+      `}
+    </div>
+
+    <div class="card">
+      <div class="section-header">
+        <div>
+          <h2 class="section-title">Top Shortfall Buckets</h2>
+          <p class="section-subtitle">Prioritize these categories in your next collection session</p>
+        </div>
+      </div>
+
+      <div class="stack-sm">
+        ${topShortfalls.map((b) => {
+          const pct = b.target > 0 ? Math.min(100, Number(((b.count / b.target) * 100).toFixed(1))) : 0;
+          return `
+            <div style="padding:10px 12px; border:1px solid var(--border); border-radius:10px; background:var(--surface-subtle);">
+              <div class="row-between" style="margin-bottom:5px;">
+                <div>
+                  <strong style="font-size:0.86rem;">${esc(b.label)}</strong>
+                  <div style="font-size:0.76rem; color:var(--ink-secondary);">${b.count.toLocaleString()} / ${b.target.toLocaleString()} (${b.remaining.toLocaleString()} left)</div>
+                </div>
+                <button class="btn btn-secondary btn-sm" type="button" data-dash-start-bucket="${esc(b.code)}">Start Session</button>
+              </div>
+              <div class="progress-track"><div class="progress-fill" style="width:${Math.max(1, pct)}%"></div></div>
+            </div>
+          `;
+        }).join('')}
+      </div>
+    </div>
+  `;
+
+  document.getElementById('btn-hero-start-session')?.addEventListener('click', openStartSessionModal);
+  document.getElementById('btn-hero-guide')?.addEventListener('click', () => openShootingGuideModal());
+  document.getElementById('btn-active-guide')?.addEventListener('click', () => {
+    const act = state.meta?.activeSession;
+    openShootingGuideModal({
+      bucketCode: act?.collectionBucket || 'FoodDaily',
+      lightingCode: act?.lightingCategory || 'Daylight'
+    });
+  });
+  document.getElementById('btn-active-new-set')?.addEventListener('click', () => {
+    const act = state.meta?.activeSession;
+    if (act) {
+      state.newSetDraft.collectionBucket = act.collectionBucket;
+      state.newSetDraft.subjectCategory = act.subjectCategory;
+      state.newSetDraft.lightingCategory = act.lightingCategory;
+      state.newSetDraft.deviceId = act.deviceId;
+    }
+    setActiveTab('new-set');
+  });
+  document.getElementById('btn-active-end-session')?.addEventListener('click', openEndSessionModal);
+
+  document.getElementById('btn-dash-retry-qa')?.addEventListener('click', () => retryPendingQaUploads({ silent: false }));
+  document.getElementById('btn-dash-open-quotas')?.addEventListener('click', () => setActiveTab('quotas'));
+
+  document.getElementById('btn-dash-sync-pull')?.addEventListener('click', async () => {
+    const c = state.meta?.supabaseConfig || {};
+    try {
+      const pulled = await pullWorkspaceFromSupabase({
+        url: c.url,
+        anonKey: c.anonKey,
+        workspaceId: c.workspaceId || 'default'
+      });
+      await db.applySupabasePull(pulled);
+      await refreshData();
+      showToast(`Pulled ${pulled.sets.length} Set(s) & ${pulled.images.length} photo(s) from Supabase.`, 'pass');
+      renderDashboardView();
+    } catch (err) {
+      showToast(err.message, 'danger', 4500);
+    }
+  });
+
+  document.getElementById('btn-dash-ai-batch')?.addEventListener('click', async () => {
+    await runGeminiCheckBatch(uncheckedJpgItems.slice(0, 12), { label: 'Dashboard QA Queue' });
+    renderDashboardView();
+  });
+
+  viewRoot.querySelectorAll('[data-dash-qa-filter]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      state.qaQueueFilter = btn.dataset.dashQaFilter;
+      renderDashboardView();
+    });
+  });
+
+  viewRoot.querySelectorAll('[data-dash-open-loupe]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      state.tab = 'sets';
+      state.activeSetId = btn.dataset.dashOpenLoupe;
+      state.reviewPane.expanded = true;
+      state.reviewPane.rightId = btn.dataset.dashImgId;
+      document.querySelectorAll('.nav-item').forEach((n) => n.classList.toggle('active', n.dataset.tab === 'sets'));
+      render();
+    });
+  });
+
+  viewRoot.querySelectorAll('[data-dash-upload-session]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const sess = (state.meta?.sessionHistory || []).find((s) => s.id === btn.dataset.dashUploadSession);
+      if (!sess) return;
+      btn.disabled = true;
+      btn.textContent = 'Uploading…';
+      const res = await syncSessionUploadState(sess, { uploadOriginals: true });
+      showToast(res.ok ? `Uploaded session (${res.storageUploaded} originals).` : `Queued: ${res.reason}`, res.ok ? 'pass' : 'warn');
+      renderDashboardView();
+    });
+  });
+
+  viewRoot.querySelectorAll('[data-dash-start-bucket]').forEach((btn) => {
+    btn.addEventListener('click', () => openStartSessionModal({ bucketCode: btn.dataset.dashStartBucket }));
+  });
 }
 
 /* ============================================================================
@@ -584,17 +1212,20 @@ async function renderSetWorkspace(setId) {
   let rightSrc = '';
   if (state.reviewPane.expanded && leftItem && rightItem) {
     const rawMap = await db.getRawFilesMap([leftItem.imageId, rightItem.imageId]);
-    const getUrl = (it) => {
-      const buf = rawMap.get(it.imageId);
-      if (buf && it.image?.exif?.format === 'JPEG') {
+    const getUrl = async (it) => {
+      let buf = rawMap.get(it.imageId);
+      if (!buf && it.image?.storagePath) {
+        buf = await ensureLocalOriginalBuffer(it.image);
+      }
+      if (buf && (it.image?.exif?.format === 'JPEG' || !it.image?.exif?.format)) {
         const u = URL.createObjectURL(new Blob([buf], { type: 'image/jpeg' }));
         state.reviewPane.objectUrls.push(u);
         return u;
       }
       return state.thumbnails.get(it.imageId) || '';
     };
-    leftSrc = getUrl(leftItem);
-    rightSrc = getUrl(rightItem);
+    leftSrc = await getUrl(leftItem);
+    rightSrc = leftItem.imageId === rightItem.imageId ? leftSrc : await getUrl(rightItem);
   }
 
   // Re-verify activeSetId hasn't changed during await
@@ -606,6 +1237,7 @@ async function renderSetWorkspace(setId) {
         <button id="btn-back-sets" class="btn btn-secondary btn-sm" type="button">← All Sets</button>
         <div class="row-gap">
           ${set.isDraft ? `<button id="btn-promote-draft" class="btn btn-pass btn-sm" type="button">Assign Official Set ID</button>` : ''}
+          <button id="btn-ai-check-set" class="btn btn-primary btn-sm" type="button">${state.aiBusy ? 'AI Checking…' : 'AI Auto-Check Set'}</button>
           <button id="btn-set-guide" class="btn btn-secondary btn-sm" type="button">Photo Guide</button>
           <button id="btn-edit-set" class="btn btn-secondary btn-sm" type="button">Edit Set</button>
           <button id="btn-open-consent" class="btn ${validation.consentRequired && !validation.hasConsent ? 'btn-warn' : 'btn-secondary'} btn-sm" type="button">
@@ -802,6 +1434,19 @@ function renderIntegratedReviewPaneHtml(set, activeItems, sharpChoices, leftItem
         </div>
       ` : ''}
 
+      ${img.aiAnalysis ? `
+        <div class="ai-card-dark">
+          <strong>Gemini AI (${esc(img.aiAnalysis.model || 'gemini-2.5-flash')}, ${Math.round((Number(img.aiAnalysis.confidence) || 0.75) * 100)}%):</strong>
+          <span class="mono">${esc(img.aiAnalysis.tf)}_${esc(img.aiAnalysis.imageType)}${img.aiAnalysis.bokehStrength ? '_' + esc(img.aiAnalysis.bokehStrength) : ''}</span>
+          • Bucket <span class="mono">${esc(img.aiAnalysis.collectionBucket)}</span>
+          • Subject <span class="mono">${esc(img.aiAnalysis.clientSubject || 'Hold / Unresolved')}</span>
+          — ${esc(img.aiAnalysis.rationale || '')}
+          ${Array.isArray(img.aiAnalysis.complianceFlags) && img.aiAnalysis.complianceFlags.length > 0
+            ? `<div style="margin-top:4px; color:#FDE68A;">Flags: ${img.aiAnalysis.complianceFlags.map((f) => esc(f)).join(', ')}</div>`
+            : ''}
+        </div>
+      ` : ''}
+
       ${rightItem.warnings.length > 0 ? `
         <div style="margin-top:10px; padding:8px 12px; border-radius:9px; background:#78350F; color:#FEF3C7; font-size:0.8rem;">
           ${rightItem.warnings.map((w) => esc(w)).join(' • ')}
@@ -919,6 +1564,7 @@ function renderIntegratedReviewPaneHtml(set, activeItems, sharpChoices, leftItem
           </div>
 
           <div class="row-gap">
+            <button id="btn-rev-ai-check" class="btn btn-primary btn-sm" type="button">${state.aiBusy ? 'AI Checking…' : 'AI Check'}</button>
             <button id="btn-rev-reshoot" class="btn btn-danger btn-sm" type="button">Request Reshoot</button>
             <button id="btn-rev-replace" class="btn btn-secondary btn-sm" type="button">Upload Replacement</button>
             <input id="input-rev-replace" type="file" accept="image/jpeg,.jpg,.jpeg" class="sr-only">
@@ -1014,6 +1660,7 @@ function renderPhotoCardHtml(set, item, allActive, setConsents) {
               <span class="badge ${img.qaStatus === 'Internally Approved' ? 'badge-pass' : (isImageRejectedOrHeld(img) ? 'badge-danger' : 'badge-warn')}">
                 ${esc(img.qaStatus || img.qcStatus || 'Awaiting QA')}
               </span>
+              ${img.aiAnalysis ? `<span class="badge ${img.aiAnalysis.needsManualReview ? 'badge-warn' : 'badge-ai'}">${img.aiAnalysis.needsManualReview ? 'AI Flagged' : 'AI Checked'} · ${Math.round((Number(img.aiAnalysis.confidence) || 0.75) * 100)}%</span>` : ''}
               ${img.hasPreservedHeic ? `<span class="badge badge-info">HEIC Preserved (${esc(img.heicConversionStatus || 'Verified')})</span>` : ''}
               ${img.needsLegacyReview ? '<span class="badge badge-danger">Legacy Review</span>' : ''}
               ${!secondState.resolved ? '<span class="badge badge-warn">2nd Review Needed</span>' : ''}
@@ -1024,6 +1671,19 @@ function renderPhotoCardHtml(set, item, allActive, setConsents) {
           ${item.errors.length > 0 ? `
             <div style="margin-top: 8px; padding: 7px 10px; border-radius: 8px; background: var(--danger-soft); color: var(--danger); font-size: 0.78rem; font-weight: 600;">
               ${item.errors.map((e) => esc(e)).join(' • ')}
+            </div>
+          ` : ''}
+
+          ${img.aiAnalysis ? `
+            <div class="ai-card">
+              <strong>Gemini AI (${esc(img.aiAnalysis.model || 'gemini-2.5-flash')}):</strong>
+              Suggested <span class="mono">${esc(img.aiAnalysis.tf)}_${esc(img.aiAnalysis.imageType)}${img.aiAnalysis.bokehStrength ? '_' + esc(img.aiAnalysis.bokehStrength) : ''}</span>
+              • Bucket <span class="mono">${esc(img.aiAnalysis.collectionBucket)}</span>
+              • Subject <span class="mono">${esc(img.aiAnalysis.clientSubject || 'Hold / Unresolved')}</span>
+              — ${esc(img.aiAnalysis.rationale || '')}
+              ${Array.isArray(img.aiAnalysis.complianceFlags) && img.aiAnalysis.complianceFlags.length > 0
+                ? `<div style="margin-top:3px; font-weight:600; color:#92400E;">Flags: ${img.aiAnalysis.complianceFlags.map((f) => esc(f)).join(', ')}</div>`
+                : ''}
             </div>
           ` : ''}
 
@@ -1135,6 +1795,7 @@ function renderPhotoCardHtml(set, item, allActive, setConsents) {
               <button class="btn btn-secondary btn-sm" type="button" data-move-up="${esc(img.id)}" ${fullIndex <= 0 ? 'disabled' : ''}>↑</button>
               <button class="btn btn-secondary btn-sm" type="button" data-move-down="${esc(img.id)}" ${fullIndex >= allActive.length - 1 ? 'disabled' : ''}>↓</button>
               <button class="btn btn-primary btn-sm" type="button" data-inspect-in-pane="${esc(img.id)}">Inspect in Split View</button>
+              <button class="btn btn-secondary btn-sm" type="button" data-ai-check="${esc(img.id)}">${state.aiBusy ? 'AI…' : 'AI Check'}</button>
             </div>
             <button class="btn btn-danger btn-sm" type="button" data-delete-image="${esc(img.id)}">Remove</button>
           </div>
@@ -1178,6 +1839,18 @@ function wireSetWorkspaceEvents(set, _validation, activeItems, rightItem) {
       lightingCode: set.lightingCategory || 'Daylight',
       setFolderName: computeSetFolderName(set)
     });
+  });
+
+  document.getElementById('btn-ai-check-set')?.addEventListener('click', async () => {
+    const candidates = activeItems
+      .filter((it) => it.deliveryJpeg || it.image?.storagePath)
+      .map((it) => ({ set, img: it.image }));
+    if (candidates.length === 0) {
+      showToast('No delivery .JPG images in this Set to analyze.', 'warn');
+      return;
+    }
+    await runGeminiCheckBatch(candidates, { label: set.setId });
+    renderSetWorkspace(set.setId);
   });
 
   document.getElementById('btn-edit-set')?.addEventListener('click', () => openEditSetModal(set));
@@ -1407,6 +2080,11 @@ function wireSetWorkspaceEvents(set, _validation, activeItems, rightItem) {
       renderSetWorkspace(set.setId);
     });
 
+    document.getElementById('btn-rev-ai-check')?.addEventListener('click', async () => {
+      await runGeminiCheckOnImage(set, rImg);
+      renderSetWorkspace(set.setId);
+    });
+
     const replaceInput = document.getElementById('input-rev-replace');
     document.getElementById('btn-rev-replace')?.addEventListener('click', () => replaceInput?.click());
     replaceInput?.addEventListener('change', async (e) => {
@@ -1455,6 +2133,15 @@ function wireSetWorkspaceEvents(set, _validation, activeItems, rightItem) {
       state.reviewPane.rightId = btn.dataset.inspectInPane;
       renderSetWorkspace(set.setId);
       viewRoot.querySelector('.review-workspace')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    });
+  });
+
+  viewRoot.querySelectorAll('[data-ai-check]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const img = getImg(btn.dataset.aiCheck);
+      if (!img) return;
+      await runGeminiCheckOnImage(set, img);
+      renderSetWorkspace(set.setId);
     });
   });
 
@@ -1609,6 +2296,7 @@ async function handleFileImports(set, fileList) {
   let heicCount = 0;
   let exifWarnCount = 0;
   let similarityWarnCount = 0;
+  const newlyImportedJpgIds = [];
 
   for (const file of files) {
     try {
@@ -1674,6 +2362,7 @@ async function handleFileImports(set, fileList) {
 
       await db.addImageWithBinary({ imageRecord, rawBuffer, thumbnailDataUrl: thumbUrl });
       importedCount++;
+      if (exif.format === 'JPEG') newlyImportedJpgIds.push(imageRecord.id);
       if (exif.status === 'HEIC') heicCount++;
       else if (exif.status !== 'OK') exifWarnCount++;
     } catch (err) {
@@ -1690,6 +2379,21 @@ async function handleFileImports(set, fileList) {
     showToast(`Imported ${importedCount} untouched photo(s) with verified EXIF.`, 'pass');
   }
   renderSetWorkspace(set.setId);
+
+  if (
+    newlyImportedJpgIds.length > 0 &&
+    state.meta?.aiConfig?.autoCheckOnImport &&
+    state.geminiServerEnabled &&
+    navigator.onLine
+  ) {
+    const items = newlyImportedJpgIds
+      .map((id) => state.images.find((i) => i.id === id))
+      .filter(Boolean)
+      .map((img) => ({ set, img }));
+    if (items.length > 0) {
+      await runGeminiCheckBatch(items, { label: `${set.setId} import` });
+    }
+  }
 }
 
 async function handleRejectedReplacement(set, rejectedImg, file) {
@@ -3326,8 +4030,10 @@ function renderSupabaseSubtab(container) {
         consents: state.consents,
         deliveryRevisions: state.deliveryRevisions,
         conflicts: state.conflicts,
+        sessionHistory: state.meta?.sessionHistory || [],
         rawBuffersByImageId: rawMap,
-        uploadOriginals
+        uploadOriginals,
+        uploadConsents: uploadOriginals
       });
       showToast(`Synced ${res.pushedSets} Sets & ${res.pushedImages} images to Supabase (${res.storageUploaded} binaries uploaded).`, 'pass', 4500);
     } catch (err) {
@@ -3718,6 +4424,22 @@ async function openSettingsModal() {
         </div>
       </form>
 
+      <div style="padding: 12px; border: 1px solid var(--border); border-radius: 11px; background: #F5F7FF;">
+        <div class="row-between">
+          <strong style="font-size: 0.88rem; color: #1E1B4B;">Gemini Vision AI Auto-Check</strong>
+          <span class="badge ${state.geminiServerEnabled ? 'badge-pass' : 'badge-warn'}">
+            ${state.geminiServerEnabled ? `Server Ready (${esc(state.geminiModel)})` : 'Needs GEMINI_API_KEY in Vercel'}
+          </span>
+        </div>
+        <p style="margin: 6px 0 8px; font-size: 0.78rem; color: #312E81;">
+          Sends a throwaway resized preview to <span class="mono">/api/gemini-analyze</span> to suggest T/F, ImageType, Bokeh, Bucket, Subject, and bystander consent flags without altering raw <span class="mono">.JPG</span> bytes.
+        </p>
+        <label style="display:flex; align-items:center; gap:8px; font-size:0.81rem; font-weight:600; cursor:pointer; color:#1E1B4B;">
+          <input id="chk-ai-auto-import" type="checkbox" ${state.meta?.aiConfig?.autoCheckOnImport ? 'checked' : ''}>
+          Auto-check newly imported .JPGs with Gemini Vision when online
+        </label>
+      </div>
+
       <div style="padding: 12px; border: 1px solid var(--border); border-radius: 11px; font-size: 0.82rem;">
         <strong>Local IndexedDB Storage:</strong>
         ${est && est.usage !== undefined
@@ -3728,6 +4450,17 @@ async function openSettingsModal() {
   `);
 
   document.getElementById('btn-close-modal')?.addEventListener('click', closeModal);
+
+  document.getElementById('chk-ai-auto-import')?.addEventListener('change', async (e) => {
+    const nextAiCfg = {
+      ...(state.meta?.aiConfig || {}),
+      autoCheckOnImport: Boolean(e.target.checked),
+      model: state.geminiModel || 'gemini-2.5-flash'
+    };
+    await db.setMetaKey('aiConfig', nextAiCfg);
+    await refreshData();
+    showToast(`Gemini auto-check on import ${e.target.checked ? 'enabled' : 'disabled'}.`, 'pass');
+  });
 
   document.getElementById('btn-reshow-banner')?.addEventListener('click', async () => {
     await db.setMetaKey('preflightDismissed', false);
@@ -3760,14 +4493,17 @@ async function openSettingsModal() {
 /* ============================================================================
  * START / END COLLECTION SESSION MODALS
  * ========================================================================== */
-function openStartSessionModal() {
+function openStartSessionModal(opts = {}) {
   if (state.meta?.activeSession) {
     openEndSessionModal();
     return;
   }
 
-  let draftBucket = state.newSetDraft.collectionBucket || 'FoodDaily';
-  let draftSubject = state.newSetDraft.subjectCategory || BUCKET_MAP[draftBucket]?.defaultClientSubject || 'DailyObject';
+  const presetBucket = (opts && typeof opts === 'object' && typeof opts.bucketCode === 'string' && BUCKET_MAP[opts.bucketCode])
+    ? opts.bucketCode
+    : null;
+  let draftBucket = presetBucket || state.newSetDraft.collectionBucket || 'FoodDaily';
+  let draftSubject = BUCKET_MAP[draftBucket]?.defaultClientSubject || state.newSetDraft.subjectCategory || 'DailyObject';
   let draftLighting = state.newSetDraft.lightingCategory || 'Daylight';
   let draftDevice = state.newSetDraft.deviceId || state.devices[0]?.deviceId || 'D01';
   let draftCollector = state.meta?.activeCollectorId || 'Collector-1';
@@ -3940,13 +4676,18 @@ function openEndSessionModal() {
   const sessionSetIds = new Set(active.setIds || []);
   const sessionSets = state.sets.filter((s) => sessionSetIds.has(s.setId));
   const sessionImages = state.images.filter((i) => sessionSetIds.has(i.setId) && !isImageSuperseded(i));
+  const sessionConsents = state.consents.filter(
+    (c) => sessionSetIds.has(c.setId) || (Array.isArray(c.setIds) && c.setIds.some((sid) => sessionSetIds.has(sid)))
+  );
   const exifOk = sessionImages.filter((i) => i.exif?.status === 'OK').length;
   const elapsed = formatSessionElapsed(active.startedAt);
+  const supaCfg = state.meta?.supabaseConfig || {};
+  const hasSupa = Boolean(supaCfg.url && supaCfg.anonKey);
 
   openModal(`
     <div class="section-header">
       <div>
-        <h2 class="section-title">Active Collection Session Summary</h2>
+        <h2 class="section-title">End Collection Session &amp; Submit for QA</h2>
         <p class="section-subtitle">${esc(active.collectorId)} • ${esc(active.deviceId)} • Started ${esc(formatShortDate(active.startedAt))}</p>
       </div>
       <button id="btn-close-modal" class="btn btn-ghost btn-sm" type="button">Close</button>
@@ -3971,14 +4712,20 @@ function openEndSessionModal() {
       </div>
     </div>
 
+    <div style="margin-top: 12px; padding: 11px 12px; border-radius: 11px; background: ${hasSupa && navigator.onLine ? 'var(--accent-soft)' : 'var(--warn-soft)'}; color: ${hasSupa && navigator.onLine ? '#1E3A8A' : '#92400E'}; font-size: 0.8rem;">
+      <strong>Automatic QA Review Upload:</strong>
+      Ending this session marks session images as <span class="mono">Awaiting QA</span> and uploads Set metadata, raw originals (<span class="mono">aces-originals</span>), and ${sessionConsents.length} consent form(s) (<span class="mono">aces-consents</span>) to Supabase${hasSupa ? (navigator.onLine ? '.' : ' (offline right now — will queue and auto-retry when back online).') : ' (configure Supabase first or end locally and sync later).'}
+    </div>
+
     <div class="stack-sm" style="margin-top: 14px;">
       <div class="row-gap">
-        <button id="btn-end-open-supa" class="btn btn-secondary btn-sm" type="button">Go to Supabase Sync</button>
-        <button id="btn-end-open-export" class="btn btn-secondary btn-sm" type="button">Go to Delivery &amp; Backups</button>
+        <button id="btn-end-open-supa" class="btn btn-secondary btn-sm" type="button">Supabase Settings</button>
+        <button id="btn-end-open-export" class="btn btn-secondary btn-sm" type="button">Delivery &amp; Backups</button>
       </div>
       <div class="row-gap" style="justify-content: flex-end; margin-top: 10px; padding-top: 10px; border-top: 1px solid var(--border);">
-        <button id="btn-keep-session" class="btn btn-secondary" type="button">Keep Session Running</button>
-        <button id="btn-finish-session" class="btn btn-danger" type="button">Finish &amp; End Session</button>
+        <button id="btn-keep-session" class="btn btn-secondary" type="button">Keep Running</button>
+        <button id="btn-finish-session" class="btn btn-secondary" type="button">End Locally Only</button>
+        <button id="btn-finish-upload-session" class="btn btn-primary" type="button">Finish &amp; Upload for QA Review</button>
       </div>
     </div>
   `);
@@ -3995,20 +4742,62 @@ function openEndSessionModal() {
     state.exportSubTab = 'delivery';
     setActiveTab('devices-export');
   });
-  document.getElementById('btn-finish-session')?.addEventListener('click', async () => {
-    const history = Array.isArray(state.meta?.sessionHistory) ? [...state.meta.sessionHistory] : [];
-    history.unshift({
+
+  const archiveSessionLocally = async (initialUploadStatus = 'Local Only') => {
+    const endedAt = new Date().toISOString();
+    const record = {
       ...active,
-      endedAt: new Date().toISOString(),
+      endedAt,
       setCount: sessionSets.length,
-      imageCount: sessionImages.length
-    });
+      imageCount: sessionImages.length,
+      exifOkCount: exifOk,
+      uploadedForQa: false,
+      uploadedForQaAt: null,
+      uploadStatus: initialUploadStatus
+    };
+    const history = Array.isArray(state.meta?.sessionHistory) ? [...state.meta.sessionHistory] : [];
+    history.unshift(record);
     await db.setMetaKey('sessionHistory', history.slice(0, 50));
     await db.setMetaKey('activeSession', null);
     await refreshData();
+    return record;
+  };
+
+  document.getElementById('btn-finish-session')?.addEventListener('click', async () => {
+    await archiveSessionLocally('Local Only');
     closeModal();
-    showToast(`Session closed (${sessionSets.length} Sets, ${sessionImages.length} photos).`, 'info');
-    render();
+    showToast(`Session closed locally (${sessionSets.length} Sets, ${sessionImages.length} photos).`, 'info');
+    setActiveTab('dashboard');
+  });
+
+  document.getElementById('btn-finish-upload-session')?.addEventListener('click', async (e) => {
+    const btn = e.currentTarget;
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = 'Uploading for QA…';
+    }
+    state.uploadingSession = true;
+    try {
+      const record = await archiveSessionLocally('Uploading…');
+      const uploadRes = await syncSessionUploadState(record, { uploadOriginals: true });
+      closeModal();
+      if (uploadRes.ok) {
+        showToast(
+          `Session submitted for QA Review (${uploadRes.pushedSets} Set(s), ${uploadRes.storageUploaded} original(s) uploaded).`,
+          'pass',
+          5000
+        );
+      } else {
+        showToast(
+          `Session closed and queued for QA upload: ${uploadRes.reason}`,
+          'warn',
+          5000
+        );
+      }
+      setActiveTab('dashboard');
+    } finally {
+      state.uploadingSession = false;
+    }
   });
 }
 
@@ -4044,16 +4833,21 @@ async function init() {
     if (e.target === modalBackdrop) closeModal();
   });
 
-  window.addEventListener('online', refreshOfflineStatus);
+  window.addEventListener('online', () => {
+    refreshOfflineStatus();
+    retryPendingQaUploads({ silent: true });
+  });
   window.addEventListener('offline', refreshOfflineStatus);
 
   await refreshData();
 
-  // Auto-load public Supabase config from Vercel /api/config if local config is blank
+  // Always check Vercel /api/config for public Supabase defaults and Gemini server readiness
   const curSupa = state.meta?.supabaseConfig || {};
-  if (!curSupa.url || !curSupa.anonKey) {
-    const pub = await fetchPublicVercelConfig();
-    if (pub) {
+  const pub = await fetchPublicVercelConfig();
+  if (pub) {
+    state.geminiServerEnabled = Boolean(pub.geminiEnabled);
+    state.geminiModel = pub.geminiModel || 'gemini-2.5-flash';
+    if ((!curSupa.url || !curSupa.anonKey) && pub.url && pub.anonKey) {
       await db.setMetaKey('supabaseConfig', { ...curSupa, url: pub.url, anonKey: pub.anonKey });
       await refreshData();
     }
@@ -4061,6 +4855,11 @@ async function init() {
 
   await refreshOfflineStatus();
   render();
+
+  if (navigator.onLine && (state.meta?.pendingQaUploadSessionIds || []).length > 0) {
+    retryPendingQaUploads({ silent: true });
+  }
+
   setInterval(() => {
     if (state.meta?.activeSession) updateSessionHeaderAndTimers();
   }, 1000);

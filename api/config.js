@@ -3,6 +3,8 @@ export default function handler(req, res) {
   res.setHeader('Cache-Control', 'no-store');
   res.status(200).json({
     supabaseUrl: process.env.SUPABASE_URL || '',
-    supabaseAnonKey: process.env.SUPABASE_ANON_KEY || ''
+    supabaseAnonKey: process.env.SUPABASE_ANON_KEY || '',
+    geminiEnabled: Boolean(process.env.GEMINI_API_KEY),
+    geminiModel: process.env.GEMINI_MODEL || 'gemini-2.5-flash'
   });
 }

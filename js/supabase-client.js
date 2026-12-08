@@ -5,10 +5,12 @@ export async function fetchPublicVercelConfig() {
     const res = await fetch('./api/config', { cache: 'no-store' });
     if (!res.ok) return null;
     const data = await res.json();
-    if (data && data.supabaseUrl && data.supabaseAnonKey) {
+    if (data) {
       return {
-        url: String(data.supabaseUrl).replace(/\/+$/, ''),
-        anonKey: String(data.supabaseAnonKey),
+        url: data.supabaseUrl ? String(data.supabaseUrl).replace(/\/+$/, '') : '',
+        anonKey: data.supabaseAnonKey ? String(data.supabaseAnonKey) : '',
+        geminiEnabled: Boolean(data.geminiEnabled),
+        geminiModel: data.geminiModel || 'gemini-2.5-flash',
         source: 'vercel-env'
       };
     }
@@ -94,6 +96,13 @@ async function selectRest(baseUrl, key, table, workspaceId) {
   return res.json();
 }
 
+function encodeStoragePath(objectPath) {
+  return String(objectPath || '')
+    .split('/')
+    .map((seg) => encodeURIComponent(seg))
+    .join('/');
+}
+
 export async function pushWorkspaceToSupabase({
   url,
   anonKey,
@@ -108,24 +117,109 @@ export async function pushWorkspaceToSupabase({
   consents = [],
   deliveryRevisions = [],
   conflicts = [],
+  sessionHistory = null,
   rawBuffersByImageId = new Map(),
-  uploadOriginals = false
+  uploadOriginals = false,
+  uploadConsents = false,
+  onlySetIds = null,
+  strictStorage = false,
+  includeWorkspaceMeta = true
 }) {
   const baseUrl = String(url || '').trim().replace(/\/+$/, '');
   const key = String(anonKey || '').trim();
   if (!baseUrl || !key) throw new Error('Supabase URL and Anon Key are required.');
 
-  await upsertRest(baseUrl, key, 'aces_workspaces', [
-    {
-      workspace_id: workspaceId,
-      campaign: campaign || {},
-      governance: governance || {},
-      used_set_ids: meta?.usedSetIds || [],
-      retired_set_ids: meta?.retiredSetIds || [],
-      next_set_number: meta?.nextSetNumber || 1,
-      updated_at: new Date().toISOString()
+  const scopedSetIds = onlySetIds && (Array.isArray(onlySetIds) ? onlySetIds.length > 0 : onlySetIds.size > 0)
+    ? new Set(onlySetIds)
+    : null;
+
+  const targetSets = scopedSetIds
+    ? sets.filter((s) => scopedSetIds.has(s.setId))
+    : sets;
+  const targetImages = scopedSetIds
+    ? images.filter((i) => scopedSetIds.has(i.setId))
+    : images;
+  const targetConsents = scopedSetIds
+    ? consents.filter((c) => scopedSetIds.has(c.setId) || (Array.isArray(c.setIds) && c.setIds.some((sid) => scopedSetIds.has(sid))))
+    : consents;
+
+  let storageUploaded = 0;
+  let consentStorageUploaded = 0;
+  const storagePathsByImageId = {};
+  const consentPathsById = {};
+  const storageErrors = [];
+
+  if (uploadOriginals && rawBuffersByImageId && rawBuffersByImageId.size > 0) {
+    for (const img of targetImages) {
+      const buf = rawBuffersByImageId.get(img.id);
+      if (!buf) continue;
+      const safeName = String(img.originalFileName || 'photo.jpg').replace(/[\\/]+/g, '_');
+      const objectPath = `${workspaceId}/${img.setId}/${img.id}_${safeName}`;
+      const upRes = await fetch(`${baseUrl}/storage/v1/object/aces-originals/${encodeStoragePath(objectPath)}`, {
+        method: 'POST',
+        headers: {
+          apikey: key,
+          Authorization: `Bearer ${key}`,
+          'Content-Type': img.exif?.format === 'HEIC' ? 'image/heic' : 'image/jpeg',
+          'x-upsert': 'true'
+        },
+        body: buf
+      });
+      if (upRes.ok) {
+        storageUploaded++;
+        storagePathsByImageId[img.id] = objectPath;
+      } else {
+        storageErrors.push({ type: 'original', id: img.id, status: upRes.status, path: objectPath });
+      }
     }
-  ], 'workspace_id');
+  }
+
+  if (uploadConsents || uploadOriginals) {
+    for (const c of targetConsents) {
+      const pngBuf = c?.pngBuffer;
+      if (!pngBuf || !pngBuf.byteLength) continue;
+      const safeParticipant = String(c.participantId || 'participant').replace(/[\\/]+/g, '_');
+      const cPath = `${workspaceId}/consents/${c.id}_${safeParticipant}.png`;
+      const bodyBytes = pngBuf instanceof Uint8Array ? pngBuf : new Uint8Array(pngBuf);
+      const upRes = await fetch(`${baseUrl}/storage/v1/object/aces-consents/${encodeStoragePath(cPath)}`, {
+        method: 'POST',
+        headers: {
+          apikey: key,
+          Authorization: `Bearer ${key}`,
+          'Content-Type': 'image/png',
+          'x-upsert': 'true'
+        },
+        body: bodyBytes
+      });
+      if (upRes.ok) {
+        consentStorageUploaded++;
+        consentPathsById[c.id] = cPath;
+      } else {
+        storageErrors.push({ type: 'consent', id: c.id, status: upRes.status, path: cPath });
+      }
+    }
+  }
+
+  if (strictStorage && storageErrors.length > 0) {
+    throw new Error(`Storage upload failed for ${storageErrors.length} file(s) (HTTP ${storageErrors[0].status}).`);
+  }
+
+  if (includeWorkspaceMeta) {
+    const hist = Array.isArray(sessionHistory)
+      ? sessionHistory
+      : (Array.isArray(campaign?.sessionHistory) ? campaign.sessionHistory : []);
+    await upsertRest(baseUrl, key, 'aces_workspaces', [
+      {
+        workspace_id: workspaceId,
+        campaign: { ...(campaign || {}), sessionHistory: hist },
+        governance: governance || {},
+        used_set_ids: meta?.usedSetIds || [],
+        retired_set_ids: meta?.retiredSetIds || [],
+        next_set_number: meta?.nextSetNumber || 1,
+        updated_at: new Date().toISOString()
+      }
+    ], 'workspace_id');
+  }
 
   await upsertRest(
     baseUrl,
@@ -165,7 +259,7 @@ export async function pushWorkspaceToSupabase({
     baseUrl,
     key,
     'aces_sets',
-    sets.map((s) => ({
+    targetSets.map((s) => ({
       workspace_id: workspaceId,
       set_id: s.setId,
       collection_bucket: s.collectionBucket || null,
@@ -184,17 +278,20 @@ export async function pushWorkspaceToSupabase({
     baseUrl,
     key,
     'aces_images',
-    images.map((i) => ({
-      id: i.id,
-      workspace_id: workspaceId,
-      set_id: i.setId,
-      sha256: i.sha256 || null,
-      qa_status: i.qaStatus || i.qcStatus || 'Awaiting QA',
-      client_status: i.clientStatus || 'Not Delivered',
-      revision: Number(i.revision) || 1,
-      payload: i,
-      updated_at: new Date().toISOString()
-    })),
+    targetImages.map((i) => {
+      const recordedPath = storagePathsByImageId[i.id] || i.storagePath || null;
+      return {
+        id: i.id,
+        workspace_id: workspaceId,
+        set_id: i.setId,
+        sha256: i.sha256 || null,
+        qa_status: i.qaStatus || i.qcStatus || 'Awaiting QA',
+        client_status: i.clientStatus || 'Not Delivered',
+        revision: Number(i.revision) || 1,
+        payload: recordedPath ? { ...i, storagePath: recordedPath } : i,
+        updated_at: new Date().toISOString()
+      };
+    }),
     'id'
   );
 
@@ -202,75 +299,89 @@ export async function pushWorkspaceToSupabase({
     baseUrl,
     key,
     'aces_consents',
-    consents.map((c) => ({
-      id: c.id,
-      workspace_id: workspaceId,
-      participant_id: c.participantId || 'Participant',
-      consent_category: c.consentCategory || 'Person',
-      set_id: c.setId || (Array.isArray(c.setIds) ? c.setIds[0] : ''),
-      signed_at: c.signedAt || new Date().toISOString(),
-      payload: { ...c, pngBuffer: undefined }
-    })),
+    targetConsents.map((c) => {
+      const pngPath = consentPathsById[c.id] || c.pngStoragePath || null;
+      return {
+        id: c.id,
+        workspace_id: workspaceId,
+        participant_id: c.participantId || 'Participant',
+        consent_category: c.consentCategory || 'Person',
+        set_id: c.setId || (Array.isArray(c.setIds) ? c.setIds[0] : ''),
+        signed_at: c.signedAt || new Date().toISOString(),
+        payload: { ...c, pngBuffer: undefined, ...(pngPath ? { pngStoragePath: pngPath } : {}) }
+      };
+    }),
     'id'
   );
 
-  await upsertRest(
-    baseUrl,
-    key,
-    'aces_delivery_revisions',
-    deliveryRevisions.map((r) => ({
-      revision_id: r.revisionId,
-      workspace_id: workspaceId,
-      mode: r.mode,
-      client_ready: Boolean(r.clientReady),
-      archive_sha256: r.archiveSha256 || null,
-      payload: r,
-      created_at: r.createdAt || new Date().toISOString()
-    })),
-    'revision_id'
-  );
+  if (!scopedSetIds) {
+    await upsertRest(
+      baseUrl,
+      key,
+      'aces_delivery_revisions',
+      deliveryRevisions.map((r) => ({
+        revision_id: r.revisionId,
+        workspace_id: workspaceId,
+        mode: r.mode,
+        client_ready: Boolean(r.clientReady),
+        archive_sha256: r.archiveSha256 || null,
+        payload: r,
+        created_at: r.createdAt || new Date().toISOString()
+      })),
+      'revision_id'
+    );
 
-  await upsertRest(
-    baseUrl,
-    key,
-    'aces_conflicts',
-    conflicts.map((c) => ({
-      id: c.id,
-      workspace_id: workspaceId,
-      kind: c.kind,
-      status: c.status || 'Open',
-      payload: c
-    })),
-    'id'
-  );
-
-  let storageUploaded = 0;
-  if (uploadOriginals && rawBuffersByImageId.size > 0) {
-    for (const img of images) {
-      const buf = rawBuffersByImageId.get(img.id);
-      if (!buf) continue;
-      const objectPath = `${workspaceId}/${img.setId}/${img.id}_${img.originalFileName || 'photo.jpg'}`;
-      const upRes = await fetch(`${baseUrl}/storage/v1/object/aces-originals/${encodeURIComponent(objectPath).replace(/%2F/g, '/')}`, {
-        method: 'POST',
-        headers: {
-          apikey: key,
-          Authorization: `Bearer ${key}`,
-          'Content-Type': img.exif?.format === 'HEIC' ? 'image/heic' : 'image/jpeg',
-          'x-upsert': 'true'
-        },
-        body: buf
-      });
-      if (upRes.ok) storageUploaded++;
-    }
+    await upsertRest(
+      baseUrl,
+      key,
+      'aces_conflicts',
+      conflicts.map((c) => ({
+        id: c.id,
+        workspace_id: workspaceId,
+        kind: c.kind,
+        status: c.status || 'Open',
+        payload: c
+      })),
+      'id'
+    );
   }
 
   return {
-    pushedSets: sets.length,
-    pushedImages: images.length,
-    pushedConsents: consents.length,
+    pushedSets: targetSets.length,
+    pushedImages: targetImages.length,
+    pushedConsents: targetConsents.length,
     storageUploaded,
+    consentStorageUploaded,
+    storagePathsByImageId,
+    consentPathsById,
+    storageErrors,
     syncedAt: new Date().toISOString()
   };
+}
+
+export async function downloadOriginalFromSupabaseStorage({
+  url,
+  anonKey,
+  objectPath,
+  bucket = 'aces-originals'
+}) {
+  const baseUrl = String(url || '').trim().replace(/\/+$/, '');
+  const key = String(anonKey || '').trim();
+  if (!baseUrl || !key || !objectPath) return null;
+
+  try {
+    const res = await fetch(`${baseUrl}/storage/v1/object/${bucket}/${encodeStoragePath(objectPath)}`, {
+      method: 'GET',
+      headers: {
+        apikey: key,
+        Authorization: `Bearer ${key}`
+      }
+    });
+    if (!res.ok) return null;
+    return await res.arrayBuffer();
+  } catch {
+    return null;
+  }
 }
 
 export async function pullWorkspaceFromSupabase({ url, anonKey, workspaceId = 'default' }) {

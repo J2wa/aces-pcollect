@@ -946,15 +946,17 @@ body {
 }
 
 .bottom-nav-inner {
-  max-width: 720px;
+  max-width: 780px;
   margin: 0 auto;
   display: grid;
-  grid-template-columns: repeat(4, 1fr);
+  grid-template-columns: repeat(5, minmax(0, 1fr));
   gap: 4px;
 }
 
 .nav-item {
+  min-width: 0;
   min-height: 50px;
+  padding: 4px 2px;
   border: 0;
   background: transparent;
   border-radius: 10px;
@@ -965,14 +967,21 @@ body {
   gap: 3px;
   color: var(--ink-muted);
   font-family: inherit;
-  font-size: 0.72rem;
+  font-size: 0.68rem;
   font-weight: 600;
   cursor: pointer;
 }
 
+.nav-item span {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .nav-item svg {
-  width: 21px;
-  height: 21px;
+  width: 20px;
+  height: 20px;
 }
 
 .nav-item.active {
@@ -1552,5 +1561,124 @@ body {
   background: var(--pass);
   box-shadow: 0 0 0 3px rgba(14, 138, 68, 0.22);
 }
+
+/* Dashboard, QA Review Queue & Gemini AI */
+.dash-kpi-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
+  gap: 10px;
+}
+
+.dash-kpi-card {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  padding: 12px 13px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.dash-kpi-val {
+  font-family: var(--font-mono);
+  font-size: 1.32rem;
+  font-weight: 800;
+  color: var(--ink);
+  line-height: 1.15;
+}
+
+.dash-kpi-label {
+  font-size: 0.74rem;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--ink-muted);
+}
+
+.dash-kpi-sub {
+  font-size: 0.76rem;
+  color: var(--ink-secondary);
+}
+
+.qa-queue-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.qa-queue-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 11px 12px;
+  border-radius: 11px;
+  border: 1px solid var(--border);
+  background: var(--surface-subtle);
+}
+
+.qa-queue-row-main {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  flex: 1 1 240px;
+}
+
+.qa-queue-thumb {
+  width: 52px;
+  height: 52px;
+  border-radius: 8px;
+  object-fit: cover;
+  background: #0F172A;
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: #CBD5E1;
+  font-size: 0.68rem;
+  font-weight: 700;
+}
+
+.badge-ai {
+  background: #EEF2FF;
+  color: #3730A3;
+  border: 1px solid #C7D2FE;
+}
+
+.ai-card {
+  margin-top: 8px;
+  padding: 9px 11px;
+  border-radius: 9px;
+  background: #F5F7FF;
+  border: 1px solid #C7D2FE;
+  font-size: 0.78rem;
+  color: #1E1B4B;
+}
+
+.ai-card-dark {
+  margin-top: 10px;
+  padding: 9px 12px;
+  border-radius: 9px;
+  background: #172554;
+  border: 1px solid #3B82F6;
+  color: #DBEAFE;
+  font-size: 0.8rem;
+}
+
+.session-history-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--surface-subtle);
+}
+
 
 

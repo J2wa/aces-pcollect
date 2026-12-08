@@ -5,6 +5,6 @@ export default function handler(req, res) {
     supabaseUrl: process.env.SUPABASE_URL || '',
     supabaseAnonKey: process.env.SUPABASE_ANON_KEY || '',
     geminiEnabled: Boolean(process.env.GEMINI_API_KEY),
-    geminiModel: process.env.GEMINI_MODEL || 'gemini-2.5-flash'
+    geminiModel: process.env.GEMINI_MODEL || 'gemini-3.5-flash-lite'
   });
 }

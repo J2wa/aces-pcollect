@@ -324,10 +324,12 @@ export default async function handler(req, res) {
     return;
   }
 
-  const requestedModel = typeof body.model === 'string' && /^[a-zA-Z0-9._-]+$/.test(body.model.trim())
+  const defaultModel = process.env.GEMINI_MODEL || 'gemini-3.5-flash-lite';
+  const requestedModelRaw = typeof body.model === 'string' && /^[a-zA-Z0-9._-]+$/.test(body.model.trim())
     ? body.model.trim()
     : '';
-  const model = requestedModel || process.env.GEMINI_MODEL || 'gemini-2.5-flash';
+  const requestedModel = requestedModelRaw === 'gemini-2.5-flash' ? '' : requestedModelRaw;
+  const model = requestedModel || defaultModel;
   const setContext = body.setContext && typeof body.setContext === 'object' ? body.setContext : {};
   const exifSummary = body.exifSummary && typeof body.exifSummary === 'object' ? body.exifSummary : {};
 

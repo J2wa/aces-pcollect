@@ -254,6 +254,7 @@ try {
       body: {
         imageBase64: 'data:image/jpeg;base64,/9j/4AAQ',
         mimeType: 'image/jpeg',
+        model: 'gemini-2.5-flash',
         setContext: { collectionBucket: 'Architecture', subjectCategory: '' },
         exifSummary: baseExif
       }
@@ -262,6 +263,7 @@ try {
   );
   assert.equal(resOk.statusCode, 200);
   assert.equal(resOk.body.ok, true);
+  assert.equal(resOk.body.model, 'gemini-3.5-flash-lite');
   assert.equal(resOk.body.analysis.clientSubject, '');
   assert.equal(resOk.body.analysis.bokehStrength, null);
   assert.equal(resOk.body.analysis.needsManualReview, true);

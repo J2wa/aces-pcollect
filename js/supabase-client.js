@@ -10,7 +10,7 @@ export async function fetchPublicVercelConfig() {
         url: data.supabaseUrl ? String(data.supabaseUrl).replace(/\/+$/, '') : '',
         anonKey: data.supabaseAnonKey ? String(data.supabaseAnonKey) : '',
         geminiEnabled: Boolean(data.geminiEnabled),
-        geminiModel: data.geminiModel || 'gemini-2.5-flash',
+        geminiModel: data.geminiModel || 'gemini-3.5-flash-lite',
         source: 'vercel-env'
       };
     }

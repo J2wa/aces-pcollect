@@ -206,7 +206,7 @@ export async function getMeta() {
     activeCollectorId: 'Collector-1',
     activeSession: null,
     sessionHistory: [],
-    aiConfig: { autoCheckOnImport: false, model: 'gemini-2.5-flash' },
+    aiConfig: { autoCheckOnImport: false, model: 'gemini-3.5-flash-lite' },
     pendingQaUploadSessionIds: [],
     pendingQaUploadSetIds: []
   };
@@ -219,7 +219,9 @@ export async function getMeta() {
   if (!Array.isArray(map.pendingQaUploadSessionIds)) map.pendingQaUploadSessionIds = [];
   if (!Array.isArray(map.pendingQaUploadSetIds)) map.pendingQaUploadSetIds = [];
   if (!map.aiConfig || typeof map.aiConfig !== 'object') {
-    map.aiConfig = { autoCheckOnImport: false, model: 'gemini-2.5-flash' };
+    map.aiConfig = { autoCheckOnImport: false, model: 'gemini-3.5-flash-lite' };
+  } else if (map.aiConfig.model === 'gemini-2.5-flash') {
+    map.aiConfig = { ...map.aiConfig, model: 'gemini-3.5-flash-lite' };
   }
   return map;
 }

@@ -133,7 +133,7 @@ const state = {
   lightboxZoom: 1,
   lightboxObjectUrls: [],
   geminiServerEnabled: false,
-  geminiModel: 'gemini-2.5-flash',
+  geminiModel: 'gemini-3.5-flash-lite',
   aiBusy: false,
   aiProgressText: '',
   uploadingSession: false,
@@ -909,7 +909,7 @@ async function openFullImagePreviewModal(set, img) {
 
     ${img.aiAnalysis ? `
       <div class="ai-card-dark">
-        <strong>Gemini AI (${esc(img.aiAnalysis.model || 'gemini-2.5-flash')}, ${Math.round((Number(img.aiAnalysis.confidence) || 0.75) * 100)}%):</strong>
+        <strong>Gemini AI (${esc(img.aiAnalysis.model || 'gemini-3.5-flash-lite')}, ${Math.round((Number(img.aiAnalysis.confidence) || 0.75) * 100)}%):</strong>
         ${esc(img.aiAnalysis.rationale || '')}
       </div>
     ` : ''}
@@ -1104,7 +1104,7 @@ async function runGeminiCheckOnImage(set, img, { silent = false } = {}) {
       mimeType: preview.mimeType,
       setContext: set || {},
       exifSummary: img.exif || {},
-      model: state.meta?.aiConfig?.model || state.geminiModel || 'gemini-2.5-flash'
+      model: state.geminiModel || state.meta?.aiConfig?.model || 'gemini-3.5-flash-lite'
     });
 
     const updated = applyAiResultToImageRecord(set, img, aiRes, { overwriteManual: true, model: aiRes.model });
@@ -2315,7 +2315,7 @@ function renderIntegratedReviewPaneHtml(set, activeItems, sharpChoices, leftItem
 
       ${img.aiAnalysis ? `
         <div class="ai-card-dark">
-          <strong>Gemini AI (${esc(img.aiAnalysis.model || 'gemini-2.5-flash')}, ${Math.round((Number(img.aiAnalysis.confidence) || 0.75) * 100)}%):</strong>
+          <strong>Gemini AI (${esc(img.aiAnalysis.model || 'gemini-3.5-flash-lite')}, ${Math.round((Number(img.aiAnalysis.confidence) || 0.75) * 100)}%):</strong>
           <span class="mono">${esc(img.aiAnalysis.tf)}_${esc(img.aiAnalysis.imageType)}${img.aiAnalysis.bokehStrength ? '_' + esc(img.aiAnalysis.bokehStrength) : ''}</span>
           • Bucket <span class="mono">${esc(img.aiAnalysis.collectionBucket)}</span>
           • Subject <span class="mono">${esc(img.aiAnalysis.clientSubject || 'Hold / Unresolved')}</span>
@@ -2560,7 +2560,7 @@ function renderPhotoCardHtml(set, item, allActive, setConsents) {
 
           ${img.aiAnalysis ? `
             <div class="ai-card">
-              <strong>Gemini AI (${esc(img.aiAnalysis.model || 'gemini-2.5-flash')}):</strong>
+              <strong>Gemini AI (${esc(img.aiAnalysis.model || 'gemini-3.5-flash-lite')}):</strong>
               Suggested <span class="mono">${esc(img.aiAnalysis.tf)}_${esc(img.aiAnalysis.imageType)}${img.aiAnalysis.bokehStrength ? '_' + esc(img.aiAnalysis.bokehStrength) : ''}</span>
               • Bucket <span class="mono">${esc(img.aiAnalysis.collectionBucket)}</span>
               • Subject <span class="mono">${esc(img.aiAnalysis.clientSubject || 'Hold / Unresolved')}</span>
@@ -5496,7 +5496,7 @@ async function openSettingsModal() {
     const nextAiCfg = {
       ...(state.meta?.aiConfig || {}),
       autoCheckOnImport: Boolean(e.target.checked),
-      model: state.geminiModel || 'gemini-2.5-flash'
+      model: state.geminiModel || 'gemini-3.5-flash-lite'
     };
     await db.setMetaKey('aiConfig', nextAiCfg);
     await refreshData();
@@ -5892,7 +5892,7 @@ async function init() {
   const pub = await fetchPublicVercelConfig();
   if (pub) {
     state.geminiServerEnabled = Boolean(pub.geminiEnabled);
-    state.geminiModel = pub.geminiModel || 'gemini-2.5-flash';
+    state.geminiModel = pub.geminiModel || 'gemini-3.5-flash-lite';
     if ((!curSupa.url || !curSupa.anonKey) && pub.url && pub.anonKey) {
       await db.setMetaKey('supabaseConfig', { ...curSupa, url: pub.url, anonKey: pub.anonKey });
       await refreshData();

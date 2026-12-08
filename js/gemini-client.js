@@ -147,11 +147,11 @@ export function validateAndNormalizeAiResult(rawResult, setContext = {}, _exifSu
   };
 }
 
-export function applyAiResultToImageRecord(set, img, aiPayload, { overwriteManual = true, model = 'gemini-2.5-flash' } = {}) {
+export function applyAiResultToImageRecord(set, img, aiPayload, { overwriteManual = true, model = 'gemini-3.5-flash-lite' } = {}) {
   if (!img) throw new Error('Image record required.');
   const rawAnalysis = aiPayload?.analysis || aiPayload;
   const normalized = validateAndNormalizeAiResult(rawAnalysis, set || {}, img.exif || {});
-  const usedModel = aiPayload?.model || model || 'gemini-2.5-flash';
+  const usedModel = aiPayload?.model || model || 'gemini-3.5-flash-lite';
   const analyzedAt = aiPayload?.analyzedAt || new Date().toISOString();
 
   const setBucket = set?.collectionBucket || '';
@@ -292,7 +292,7 @@ export async function analyzeImageWithGemini({
 
   return {
     ok: true,
-    model: data.model || model || 'gemini-2.5-flash',
+    model: data.model || model || 'gemini-3.5-flash-lite',
     analyzedAt: data.analyzedAt || new Date().toISOString(),
     analysis: validateAndNormalizeAiResult(data.analysis, setContext, exifSummary)
   };

@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-label="Blur Dataset Companion Icon">
+  <defs>
+    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0A84FF"/>
+      <stop offset="100%" stop-color="#0055CC"/>
+    </linearGradient>
+  </defs>
+  <rect width="512" height="512" rx="112" fill="url(#bg)"/>
+  <!-- Outer folder/card frame -->
+  <path d="M96 164c0-22.1 17.9-40 40-40h84l34 34h122c22.1 0 40 17.9 40 40v174c0 22.1-17.9 40-40 40H136c-22.1 0-40-17.9-40-40V164z" fill="rgba(255,255,255,0.16)" stroke="#FFFFFF" stroke-width="14" stroke-linejoin="round"/>
+  <!-- Camera lens / aperture circle -->
+  <circle cx="256" cy="276" r="78" fill="#FFFFFF" fill-opacity="0.14" stroke="#FFFFFF" stroke-width="16"/>
+  <circle cx="256" cy="276" r="34" fill="#FFFFFF"/>
+  <!-- Aperture blades subtle lines -->
+  <path d="M256 198v32M256 322v32M178 276h32M302 276h32" stroke="#FFFFFF" stroke-width="12" stroke-linecap="round"/>
+  <!-- Sharp badge dot -->
+  <circle cx="352" cy="204" r="14" fill="#34C759" stroke="#FFFFFF" stroke-width="6"/>
+</svg>

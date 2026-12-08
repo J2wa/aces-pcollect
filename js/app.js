@@ -1,0 +1,3675 @@
+import {
+  ARCHITECTURE_SUBJECT_PROMPTS,
+  BLUR_EXTENTS,
+  BLUR_SEVERITIES,
+  BOKEH_SOURCES,
+  BOKEH_STRENGTHS,
+  BUCKET_MAP,
+  COLLECTION_BUCKETS,
+  CONSENT_CLAUSES,
+  ENCRYPTION_METHODS,
+  IMAGE_TYPES,
+  LIGHTING_CATEGORIES,
+  PROJECT_TOTAL_TARGET,
+  QA_STATUSES,
+  SECOND_REVIEW_DECISIONS,
+  SUBJECT_CATEGORIES,
+  TARGET_SET_IMAGES
+} from './constants.js';
+import { SignaturePadController, renderConsentRecordPng } from './consent-pad.js';
+import {
+  buildAssignmentFile,
+  buildReturnPackage,
+  mergeClientDecisions,
+  mergeCoordinatorReturn,
+  parseAssignmentFile,
+  reserveSetIdRange,
+  resolveConflictRecord
+} from './coordinator.js';
+import { generateUid, sha256Hex } from './crypto-utils.js';
+import * as db from './db.js';
+import { parseImageBinary, verifyHeicToJpgConversion } from './exif-parser.js';
+import {
+  buildGovernedDeliveryPackage,
+  buildInternalProgressReport,
+  buildJsonBackup,
+  buildManifestRows,
+  buildVerifiedBatchBackupZip,
+  parseAndVerifyBatchBackupZip,
+  parseJsonBackup,
+  verifyDesktopEncryptedArchive
+} from './exporter.js';
+import {
+  allocateNextSetId,
+  computeSetFolderName,
+  computeSetImageNames,
+  evaluateImageConsent,
+  getSecondReviewState,
+  isImageRejectedOrHeld,
+  isImageSuperseded,
+  isValidClientSubject,
+  reopenReviewOnEdit,
+  requiresSecondReview,
+  validateSet
+} from './naming.js';
+import { inspectOfflineCapabilities } from './offline-status.js';
+import { computeQuotaMetrics } from './quotas.js';
+import { buildShootingGuideHtml } from './shooting-guide.js';
+import {
+  fetchPublicVercelConfig,
+  pullWorkspaceFromSupabase,
+  pushWorkspaceToSupabase,
+  testSupabaseConnection
+} from './supabase-client.js';
+import {
+  computeSimilarityScore,
+  computeThumbnailFingerprint,
+  createUiThumbnail,
+  esc,
+  formatBytes,
+  formatShortDate,
+  showToast,
+  triggerDownload
+} from './ui-helpers.js';
+import { buildDeliveryManifestXlsx } from './xlsx-writer.js';
+
+const state = {
+  tab: 'sets', // 'sets' | 'new-set' | 'quotas' | 'devices-export'
+  exportSubTab: 'coordinator', // 'coordinator' | 'devices' | 'delivery' | 'supabase'
+  activeSetId: null,
+  setSearch: '',
+  setFilter: 'all',
+  photoFilter: 'all',
+  newSetDraft: {
+    collectionBucket: 'FoodDaily',
+    subjectCategory: 'DailyObject',
+    lightingCategory: 'Daylight',
+    deviceId: 'D01',
+    notes: ''
+  },
+  meta: null,
+  devices: [],
+  allocations: [],
+  sets: [],
+  images: [],
+  consents: [],
+  deliveryRevisions: [],
+  conflicts: [],
+  thumbnails: new Map(),
+  selectedExportSetIds: new Set(),
+  exportSelectInitialized: false,
+  offlineStatus: null,
+  supabaseTestResult: null,
+  reviewPane: {
+    expanded: true,
+    leftId: null,
+    rightId: null,
+    zoom: 1,
+    objectUrls: []
+  },
+  activeSigPad: null
+};
+
+const viewRoot = document.getElementById('view-root');
+const preflightBanner = document.getElementById('preflight-banner');
+const modalBackdrop = document.getElementById('modal-backdrop');
+const modalPanel = document.getElementById('modal-panel');
+const offlineBtn = document.getElementById('btn-offline-status');
+
+function getImagesBySetMap() {
+  const map = new Map();
+  for (const img of state.images) {
+    if (!map.has(img.setId)) map.set(img.setId, []);
+    map.get(img.setId).push(img);
+  }
+  return map;
+}
+
+function getConsentsBySetMap() {
+  const map = new Map();
+  for (const c of state.consents) {
+    const ids = new Set(Array.isArray(c.setIds) ? c.setIds : []);
+    if (c.setId) ids.add(c.setId);
+    for (const sid of ids) {
+      if (!map.has(sid)) map.set(sid, []);
+      map.get(sid).push(c);
+    }
+  }
+  return map;
+}
+
+async function refreshOfflineStatus() {
+  const res = await inspectOfflineCapabilities();
+  state.offlineStatus = res;
+  if (offlineBtn) {
+    offlineBtn.textContent = res.statusLabel;
+    offlineBtn.className = `status-pill-btn ${res.badgeClass}`;
+  }
+}
+
+async function refreshData() {
+  const [meta, devices, allocations, sets, images, consents, deliveryRevisions, conflicts, thumbs] = await Promise.all([
+    db.getMeta(),
+    db.getAllDevices(),
+    db.getAllAllocations(),
+    db.getAllSets(),
+    db.getAllImages(),
+    db.getAllConsents(),
+    db.getAllDeliveryRevisions(),
+    db.getAllConflicts(),
+    db.getAllThumbnailsMap()
+  ]);
+
+  state.meta = meta;
+  state.devices = devices;
+  state.allocations = allocations;
+  state.sets = sets;
+  state.images = images;
+  state.consents = consents;
+  state.deliveryRevisions = deliveryRevisions;
+  state.conflicts = conflicts;
+  state.thumbnails = thumbs;
+
+  if (!devices.some((d) => d.deviceId === state.newSetDraft.deviceId) && devices.length > 0) {
+    state.newSetDraft.deviceId = devices[0].deviceId;
+  }
+
+  const validSetIds = new Set(sets.map((s) => s.setId));
+  for (const id of Array.from(state.selectedExportSetIds)) {
+    if (!validSetIds.has(id)) state.selectedExportSetIds.delete(id);
+  }
+  if (!state.exportSelectInitialized && sets.length > 0) {
+    for (const s of sets) {
+      if (!s.isDraft) state.selectedExportSetIds.add(s.setId);
+    }
+    state.exportSelectInitialized = true;
+  }
+}
+
+function updatePreflightBanner() {
+  preflightBanner.hidden = Boolean(state.meta?.preflightDismissed);
+}
+
+function setActiveTab(tab) {
+  state.tab = tab;
+  if (tab !== 'sets') state.activeSetId = null;
+  document.querySelectorAll('.nav-item').forEach((btn) => {
+    btn.classList.toggle('active', btn.dataset.tab === tab);
+  });
+  render();
+}
+
+function clearReviewObjectUrls() {
+  for (const u of state.reviewPane.objectUrls) URL.revokeObjectURL(u);
+  state.reviewPane.objectUrls = [];
+}
+
+function closeModal() {
+  if (state.activeSigPad) {
+    state.activeSigPad.destroy();
+    state.activeSigPad = null;
+  }
+  modalBackdrop.classList.add('hidden');
+  modalPanel.className = 'modal-panel';
+  modalPanel.innerHTML = '';
+}
+
+function openModal(html) {
+  modalPanel.className = 'modal-panel';
+  modalPanel.innerHTML = html;
+  modalBackdrop.classList.remove('hidden');
+}
+
+function render() {
+  updatePreflightBanner();
+  clearReviewObjectUrls();
+  if (state.tab === 'sets') {
+    if (state.activeSetId && state.sets.some((s) => s.setId === state.activeSetId)) {
+      renderSetWorkspace(state.activeSetId);
+    } else {
+      state.activeSetId = null;
+      renderSetsList();
+    }
+  } else if (state.tab === 'new-set') {
+    renderNewSetView();
+  } else if (state.tab === 'quotas') {
+    renderQuotasView();
+  } else if (state.tab === 'devices-export') {
+    renderDevicesAndExportView();
+  }
+}
+
+/* ============================================================================
+ * VIEW 1: SETS LIST
+ * ========================================================================== */
+function renderSetsList() {
+  const imgMap = getImagesBySetMap();
+  const conMap = getConsentsBySetMap();
+
+  const enriched = state.sets.map((set) => {
+    const imgs = imgMap.get(set.setId) || [];
+    const cons = conMap.get(set.setId) || [];
+    const validation = validateSet(set, imgs, cons);
+    return { set, imgs, cons, validation };
+  });
+
+  const searchLower = state.setSearch.trim().toLowerCase();
+  const filtered = enriched.filter(({ set, imgs, validation }) => {
+    if (searchLower) {
+      const bucketLabel = BUCKET_MAP[set.collectionBucket]?.label || set.collectionBucket || '';
+      const hay = `${validation.folderName} ${bucketLabel} ${set.notes || ''}`.toLowerCase();
+      if (!hay.includes(searchLower)) return false;
+    }
+    if (state.setFilter === 'ready') return validation.ready && !set.isDraft;
+    if (state.setFilter === 'attention') return !validation.ready || set.isDraft;
+    if (state.setFilter === 'consent') return validation.consentRequired && !validation.hasConsent;
+    if (state.setFilter === 'second-review') return validation.summaryCounts.pendingSecondReviewCount > 0;
+    if (state.setFilter === 'legacy') return Boolean(set.needsLegacyReview) || imgs.some((i) => i.needsLegacyReview);
+    if (state.setFilter === 'drafts') return Boolean(set.isDraft);
+    return true;
+  });
+
+  const readyCount = enriched.filter((x) => x.validation.ready && !x.set.isDraft).length;
+  const openConflicts = state.conflicts.filter((c) => c.status === 'Open').length;
+  const camp = state.meta?.campaign || {};
+
+  viewRoot.innerHTML = `
+    <div class="card">
+      <div class="section-header">
+        <div>
+          <h2 class="section-title">Collection Sets (${state.sets.length})</h2>
+          <p class="section-subtitle">
+            ${readyCount} Ready • ${state.images.filter((i) => !isImageSuperseded(i)).length} active photos
+            ${camp.lastMergedAt ? `• Last merged ${esc(camp.lastMergedBatch || '')} (${esc(formatShortDate(camp.lastMergedAt))})` : ''}
+          </p>
+        </div>
+        <div class="row-gap">
+          ${openConflicts > 0 ? `<button id="btn-jump-conflicts" class="btn btn-warn btn-sm" type="button">Conflicts (${openConflicts})</button>` : ''}
+          <button id="btn-quick-new-set" class="btn btn-primary btn-sm" type="button">+ New Set</button>
+        </div>
+      </div>
+
+      <div class="stack-sm">
+        <input id="input-set-search" class="input input-sm" type="search" placeholder="Search Set ID, Bucket, Subject, Lighting, Device, or notes..." value="${esc(state.setSearch)}">
+        <div class="filter-row">
+          ${[
+            ['all', `All (${enriched.length})`],
+            ['ready', `Ready (${readyCount})`],
+            ['attention', `Needs Attention (${enriched.length - readyCount})`],
+            ['consent', 'Consent Missing'],
+            ['second-review', '2nd Review'],
+            ['legacy', 'Legacy Review'],
+            ['drafts', 'Drafts']
+          ].map(([key, label]) => `
+            <button class="pill-btn ${state.setFilter === key ? 'active' : ''}" type="button" data-set-filter="${key}">${esc(label)}</button>
+          `).join('')}
+        </div>
+      </div>
+    </div>
+
+    ${filtered.length === 0 ? `
+      <div class="card empty-state" style="margin-top: 14px;">
+        <p style="margin: 0 0 12px; font-weight: 600; color: var(--ink);">
+          ${state.sets.length === 0 ? 'No Sets created yet' : 'No Sets match the current filter'}
+        </p>
+        <p style="margin: 0 0 16px; font-size: 0.85rem;">
+          ${state.sets.length === 0
+            ? 'Open the Photo Guide, shoot genuine photos in your phone\'s native Camera app, and create your first Set.'
+            : 'Clear the search or switch filter pills above.'}
+        </p>
+        ${state.sets.length === 0 ? '<button id="btn-empty-create-set" class="btn btn-primary" type="button">Create First Set (Set0001)</button>' : ''}
+      </div>
+    ` : `
+      <div class="sets-grid" style="margin-top: 14px;">
+        ${filtered.map(({ set, imgs, validation }) => {
+          const counts = validation.summaryCounts;
+          const pct = Math.min(100, Math.round((counts.eligibleCount / TARGET_SET_IMAGES) * 100));
+          const bucket = BUCKET_MAP[set.collectionBucket];
+          const needsLegacy = Boolean(set.needsLegacyReview) || imgs.some((i) => i.needsLegacyReview);
+          return `
+            <article class="set-card" tabindex="0" data-open-set="${esc(set.setId)}">
+              <div class="set-card-top">
+                <div>
+                  <div class="set-folder-title">${esc(validation.folderName)}</div>
+                  ${bucket ? `<div style="font-size:0.75rem; color:var(--ink-muted); margin-top:2px;">Bucket: <strong>${esc(bucket.label)}</strong></div>` : ''}
+                </div>
+                <span class="badge ${set.isDraft ? 'badge-info' : (validation.ready ? 'badge-pass' : 'badge-warn')}">
+                  ${set.isDraft ? 'Draft' : (validation.ready ? 'Ready' : 'Needs Review')}
+                </span>
+              </div>
+
+              <div>
+                <div class="row-between" style="font-size: 0.78rem; color: var(--ink-secondary); margin-bottom: 5px;">
+                  <span>${counts.eligibleCount} / ${TARGET_SET_IMAGES} eligible JPGs (${counts.tCount} T • ${counts.fCount} F)</span>
+                  <span class="mono">${pct}%</span>
+                </div>
+                <div class="progress-track">
+                  <div class="progress-fill ${validation.ready ? 'pass' : (counts.eligibleCount >= 5 ? '' : 'warn')}" style="width: ${pct}%"></div>
+                </div>
+              </div>
+
+              <div class="set-meta-row">
+                <span class="badge ${counts.sharpCount >= 1 ? 'badge-pass' : 'badge-warn'}">Sharp: ${counts.sharpCount}</span>
+                <span class="badge ${counts.exifWarningCount === 0 && counts.deliveryJpegCount > 0 ? 'badge-pass' : 'badge-warn'}">
+                  ${counts.exifWarningCount > 0 ? `EXIF Warn: ${counts.exifWarningCount}` : (counts.deliveryJpegCount > 0 ? 'EXIF OK' : 'No JPGs')}
+                </span>
+                ${counts.heicCount > 0 ? `<span class="badge badge-danger">HEIC: ${counts.heicCount}</span>` : ''}
+                ${counts.pendingSecondReviewCount > 0 ? `<span class="badge badge-warn">2nd Review: ${counts.pendingSecondReviewCount}</span>` : ''}
+                ${needsLegacy ? '<span class="badge badge-danger">Legacy Review</span>' : ''}
+                ${validation.consentRequired ? `
+                  <span class="badge ${validation.hasConsent ? 'badge-pass' : 'badge-danger'}">
+                    ${validation.hasConsent ? 'Consent Linked' : 'Consent Required'}
+                  </span>
+                ` : ''}
+              </div>
+            </article>
+          `;
+        }).join('')}
+      </div>
+    `}
+  `;
+
+  document.getElementById('btn-quick-new-set')?.addEventListener('click', () => setActiveTab('new-set'));
+  document.getElementById('btn-empty-create-set')?.addEventListener('click', () => setActiveTab('new-set'));
+  document.getElementById('btn-jump-conflicts')?.addEventListener('click', () => {
+    state.exportSubTab = 'coordinator';
+    setActiveTab('devices-export');
+  });
+
+  const searchInput = document.getElementById('input-set-search');
+  searchInput?.addEventListener('input', (e) => {
+    state.setSearch = e.target.value;
+    renderSetsList();
+    const el = document.getElementById('input-set-search');
+    if (el) {
+      el.focus();
+      el.setSelectionRange(el.value.length, el.value.length);
+    }
+  });
+
+  viewRoot.querySelectorAll('[data-set-filter]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      state.setFilter = btn.dataset.setFilter;
+      renderSetsList();
+    });
+  });
+
+  viewRoot.querySelectorAll('[data-open-set]').forEach((card) => {
+    const open = () => {
+      state.activeSetId = card.dataset.openSet;
+      state.photoFilter = 'all';
+      state.reviewPane.leftId = null;
+      state.reviewPane.rightId = null;
+      render();
+    };
+    card.addEventListener('click', open);
+    card.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' || e.key === ' ') {
+        e.preventDefault();
+        open();
+      }
+    });
+  });
+}
+
+/* ============================================================================
+ * VIEW 1B: ONE-SCREEN SET REVIEW WORKSPACE
+ * ========================================================================== */
+async function renderSetWorkspace(setId) {
+  const set = state.sets.find((s) => s.setId === setId);
+  if (!set) {
+    state.activeSetId = null;
+    renderSetsList();
+    return;
+  }
+
+  const setImages = state.images.filter((i) => i.setId === setId);
+  const setConsents = state.consents.filter(
+    (c) => c.setId === setId || (Array.isArray(c.setIds) && c.setIds.includes(setId))
+  );
+  const validation = validateSet(set, setImages, setConsents);
+  const counts = validation.summaryCounts;
+  const pct = Math.min(100, Math.round((counts.eligibleCount / TARGET_SET_IMAGES) * 100));
+  const bucket = BUCKET_MAP[set.collectionBucket];
+
+  const activeItems = validation.computedNames.filter((i) => !i.superseded && !i.testFixture);
+  const supersededItems = validation.computedNames.filter((i) => i.superseded || i.testFixture);
+  const visibleNamed = activeItems.filter((item) => {
+    if (state.photoFilter === 'T') return item.tf === 'T';
+    if (state.photoFilter === 'F') return item.tf === 'F';
+    if (state.photoFilter === 'second') return !getSecondReviewState(item.image).resolved;
+    if (state.photoFilter === 'exif-warn') return item.image?.exif?.status !== 'OK';
+    return true;
+  });
+
+  // Prepare integrated side-by-side split pane data
+  const sharpChoices = activeItems.filter((i) => i.imageType === 'Sharp' && i.deliveryJpeg);
+  const leftItem = sharpChoices.find((i) => i.imageId === state.reviewPane.leftId) || sharpChoices[0] || activeItems[0];
+  const rightItem = activeItems.find((i) => i.imageId === state.reviewPane.rightId)
+    || activeItems.find((i) => leftItem && i.imageId !== leftItem.imageId)
+    || leftItem;
+
+  if (leftItem) state.reviewPane.leftId = leftItem.imageId;
+  if (rightItem) state.reviewPane.rightId = rightItem.imageId;
+
+  let leftSrc = '';
+  let rightSrc = '';
+  if (state.reviewPane.expanded && leftItem && rightItem) {
+    const rawMap = await db.getRawFilesMap([leftItem.imageId, rightItem.imageId]);
+    const getUrl = (it) => {
+      const buf = rawMap.get(it.imageId);
+      if (buf && it.image?.exif?.format === 'JPEG') {
+        const u = URL.createObjectURL(new Blob([buf], { type: 'image/jpeg' }));
+        state.reviewPane.objectUrls.push(u);
+        return u;
+      }
+      return state.thumbnails.get(it.imageId) || '';
+    };
+    leftSrc = getUrl(leftItem);
+    rightSrc = getUrl(rightItem);
+  }
+
+  // Re-verify activeSetId hasn't changed during await
+  if (state.activeSetId !== setId) return;
+
+  viewRoot.innerHTML = `
+    <div class="card">
+      <div class="row-between">
+        <button id="btn-back-sets" class="btn btn-secondary btn-sm" type="button">← All Sets</button>
+        <div class="row-gap">
+          ${set.isDraft ? `<button id="btn-promote-draft" class="btn btn-pass btn-sm" type="button">Assign Official Set ID</button>` : ''}
+          <button id="btn-set-guide" class="btn btn-secondary btn-sm" type="button">Photo Guide</button>
+          <button id="btn-edit-set" class="btn btn-secondary btn-sm" type="button">Edit Set</button>
+          <button id="btn-open-consent" class="btn ${validation.consentRequired && !validation.hasConsent ? 'btn-warn' : 'btn-secondary'} btn-sm" type="button">
+            Consent (${setConsents.length})${validation.consentRequired && !validation.hasConsent ? ' • Required' : ''}
+          </button>
+          <button id="btn-delete-set" class="btn btn-danger btn-sm" type="button">Delete</button>
+        </div>
+      </div>
+
+      <div style="margin-top: 12px;">
+        <div class="row-between">
+          <div>
+            <div class="mono" style="font-size: 1.1rem; font-weight: 800;">${esc(validation.folderName)}</div>
+            <div style="font-size:0.8rem; color:var(--ink-secondary); margin-top:2px;">
+              Monthly Bucket: <strong>${esc(bucket?.label || set.collectionBucket || 'Unassigned')}</strong>
+              • Client Folder Subject: <strong class="mono">${esc(set.subjectCategory || 'Unresolved')}</strong>
+            </div>
+            ${set.notes ? `<p class="section-subtitle">${esc(set.notes)}</p>` : ''}
+          </div>
+          <span class="badge ${set.isDraft ? 'badge-info' : (validation.ready ? 'badge-pass' : 'badge-warn')}">
+            ${set.isDraft ? 'Draft (Needs Set ID Range)' : (validation.ready ? 'Set Ready' : 'Needs Review')}
+          </span>
+        </div>
+
+        ${set.collectionBucket === 'Architecture' && !isValidClientSubject(set.subjectCategory) ? `
+          <div style="margin-top:10px; padding:10px 12px; border-radius:10px; background:var(--warn-soft); color:#92400E; font-size:0.82rem;">
+            <strong>Architecture Bucket:</strong> Pick the applicable client Subject in <strong>Edit Set</strong> or per-image (skyline → <strong>Distant</strong>, stone/glass detail → <strong>DetailObject</strong>, signage → <strong>Text</strong>). Never use "Architecture" as a folder code.
+          </div>
+        ` : ''}
+
+        <div style="margin-top: 10px;">
+          <div class="row-between" style="font-size: 0.8rem; color: var(--ink-secondary); margin-bottom: 5px;">
+            <span><strong>${counts.eligibleCount}</strong> / ${TARGET_SET_IMAGES} eligible JPGs (min 5)</span>
+            <span class="mono">${counts.tCount} True • ${counts.fCount} False${counts.supersededCount > 0 ? ` • ${counts.supersededCount} replaced` : ''}</span>
+          </div>
+          <div class="progress-track">
+            <div class="progress-fill ${validation.ready ? 'pass' : (counts.eligibleCount >= 5 ? '' : 'warn')}" style="width: ${pct}%"></div>
+          </div>
+        </div>
+      </div>
+
+      <div class="checklist" style="margin-top: 12px;">
+        ${validation.checks.map((chk) => `
+          <div class="check-item ${chk.pass ? 'is-pass' : 'is-fail'}">
+            <span class="check-dot" aria-hidden="true">${chk.pass ? '✓' : '!'}</span>
+            <div>
+              <div class="check-label">${esc(chk.label)}</div>
+              <div class="check-detail">${esc(chk.detail)}</div>
+            </div>
+          </div>
+        `).join('')}
+      </div>
+    </div>
+
+    <div class="card" style="margin-top: 14px;">
+      <div id="import-dropzone" class="import-box">
+        <div style="font-weight: 700; font-size: 0.94rem;">Import Raw Photos from Native Camera Roll or Files</div>
+        <div style="font-size: 0.79rem; color: var(--ink-muted); margin-top: 3px;">
+          Zero recompression &amp; zero pixel edits. Tap <strong>Options → Format: Current / All Photos Data</strong> in iOS Photo Library.
+        </div>
+        <div class="import-btn-row">
+          <button id="btn-import-photos" class="btn btn-primary" type="button">Import from Photos</button>
+          <button id="btn-import-files" class="btn btn-secondary" type="button">Import from Files (Zero-Touch)</button>
+        </div>
+        <input id="input-import-photos" type="file" multiple accept="image/jpeg,image/heic,image/heif,.jpg,.jpeg,.heic,.heif" class="sr-only">
+        <input id="input-import-files" type="file" multiple class="sr-only">
+      </div>
+    </div>
+
+    ${activeItems.length > 0 ? renderIntegratedReviewPaneHtml(set, activeItems, sharpChoices, leftItem, rightItem, leftSrc, rightSrc, setConsents) : ''}
+
+    <div class="card" style="margin-top: 14px;">
+      <div class="section-header">
+        <div class="filter-row">
+          ${[
+            ['all', `All (${activeItems.length})`],
+            ['T', `True (${counts.tCount})`],
+            ['F', `False (${counts.fCount})`],
+            ['second', `2nd Review (${counts.pendingSecondReviewCount})`],
+            ['exif-warn', `EXIF Warnings (${counts.exifWarningCount + counts.heicCount})`]
+          ].map(([k, lbl]) => `
+            <button class="pill-btn ${state.photoFilter === k ? 'active' : ''}" type="button" data-photo-filter="${k}">${esc(lbl)}</button>
+          `).join('')}
+        </div>
+        <button id="btn-toggle-review-pane" class="btn btn-secondary btn-sm" type="button" ${activeItems.length === 0 ? 'disabled' : ''}>
+          ${state.reviewPane.expanded ? 'Hide One-Screen Loupe' : 'Open One-Screen Loupe'}
+        </button>
+      </div>
+
+      ${visibleNamed.length === 0 ? `
+        <div class="empty-state">
+          <p style="margin: 0; font-weight: 600;">No photos in this view</p>
+          <p style="margin: 4px 0 0; font-size: 0.82rem;">Use the Import buttons above (or drag-and-drop raw .JPG files here).</p>
+        </div>
+      ` : `
+        <div class="photo-list">
+          ${visibleNamed.map((item) => renderPhotoCardHtml(set, item, activeItems, setConsents)).join('')}
+        </div>
+      `}
+
+      ${supersededItems.length > 0 ? `
+        <details class="details-box" style="margin-top: 14px;">
+          <summary>Traceable Superseded / Rejected Originals &amp; Test Fixtures (${supersededItems.length})</summary>
+          <div class="stack-sm" style="margin-top: 8px;">
+            ${supersededItems.map((it) => `
+              <div style="padding:8px 10px; border:1px solid var(--border); border-radius:8px; background:#fff; font-size:0.8rem;">
+                <strong class="mono">${esc(it.image.originalFileName)}</strong>
+                • Status: <strong>${it.superseded ? `Replaced by ${esc(it.image.supersededByImageId)}` : 'Test Fixture (Excluded)'}</strong>
+                ${it.image.reshootReason ? `• Reshoot reason: ${esc(it.image.reshootReason)}` : ''}
+              </div>
+            `).join('')}
+          </div>
+        </details>
+      ` : ''}
+    </div>
+  `;
+
+  wireSetWorkspaceEvents(set, validation, activeItems, rightItem);
+}
+
+function renderIntegratedReviewPaneHtml(set, activeItems, sharpChoices, leftItem, rightItem, leftSrc, rightSrc, setConsents) {
+  if (!state.reviewPane.expanded) return '';
+  if (!leftItem || !rightItem) return '';
+
+  const img = rightItem.image;
+  const zoom = state.reviewPane.zoom || 1;
+  const secondState = getSecondReviewState(img);
+  const consentState = evaluateImageConsent(set, rightItem, setConsents);
+  const activeReviewer = state.meta?.activeReviewerId || 'Reviewer-1';
+
+  return `
+    <section class="review-workspace" aria-label="One-Screen Set Review Split Workspace">
+      <div class="row-between" style="margin-bottom: 8px;">
+        <div>
+          <strong style="font-size: 0.96rem;">One-Screen Set Review Split View</strong>
+          <span style="font-size:0.78rem; color:#94A3B8; margin-left:8px;">Synchronized zoom &amp; pan • Active Reviewer: <strong class="mono" style="color:#F8FAFC;">${esc(activeReviewer)}</strong></span>
+        </div>
+        <div class="row-gap">
+          ${[1, 2, 4].map((z) => `
+            <button class="btn btn-sm ${zoom === z ? 'btn-primary' : 'btn-secondary'}" type="button" data-rev-zoom="${z}">${z}×</button>
+          `).join('')}
+        </div>
+      </div>
+
+      <div class="review-filmstrip">
+        ${activeItems.map((it) => {
+          const thumb = state.thumbnails.get(it.imageId);
+          const isSel = it.imageId === rightItem.imageId;
+          const badge = isImageRejectedOrHeld(it.image) ? '!' : (it.image.qaStatus === 'Internally Approved' ? '✓' : '');
+          return `
+            <button type="button" class="filmstrip-item ${isSel ? 'active' : ''}" data-pick-review-right="${esc(it.imageId)}">
+              ${thumb ? `<img src="${thumb}" alt="${esc(it.fileName)}">` : `<div style="height:52px;display:flex;align-items:center;justify-content:center;">${esc(it.sequenceCode)}</div>`}
+              <div>${esc(it.sequenceCode)} ${badge}</div>
+            </button>
+          `;
+        }).join('')}
+      </div>
+
+      <div class="compare-grid">
+        <div class="compare-pane">
+          <div class="row-between">
+            <span class="badge badge-pass">Clear Reference</span>
+            <select id="rev-left-select" class="select select-sm" style="max-width: 240px; background:#0D1117; color:#F8FAFC; border-color:#30363D;">
+              ${(sharpChoices.length > 0 ? sharpChoices : activeItems).map((s) => `<option value="${esc(s.imageId)}" ${s.imageId === leftItem.imageId ? 'selected' : ''}>${esc(s.fileName)}</option>`).join('')}
+            </select>
+          </div>
+          <div id="rev-left-viewport" class="compare-viewport">
+            ${leftSrc ? `<img src="${leftSrc}" alt="Reference" style="transform: scale(${zoom});">` : '<div class="thumb-placeholder">No Preview</div>'}
+          </div>
+          <div style="font-family:var(--font-mono); font-size:0.74rem; color:#CBD5E1;">
+            ${esc(leftItem.image.exif?.aperture || 'Missing')} • ${esc(leftItem.image.exif?.exposureTime || 'Missing')} • ISO ${esc(leftItem.image.exif?.iso || 'Missing')} • ${esc(leftItem.image.exif?.focalLength || 'Missing')}
+          </div>
+        </div>
+
+        <div class="compare-pane">
+          <div class="row-between">
+            <span class="badge badge-info">Candidate: ${esc(rightItem.fileName)}</span>
+            <span class="badge ${img.qaStatus === 'Internally Approved' ? 'badge-pass' : (isImageRejectedOrHeld(img) ? 'badge-danger' : 'badge-warn')}">
+              ${esc(img.qaStatus || 'Awaiting QA')}
+            </span>
+          </div>
+          <div id="rev-right-viewport" class="compare-viewport">
+            ${rightSrc ? `<img src="${rightSrc}" alt="Candidate" style="transform: scale(${zoom});">` : '<div class="thumb-placeholder">No Preview</div>'}
+          </div>
+          <div style="font-family:var(--font-mono); font-size:0.74rem; color:#CBD5E1;">
+            ${esc(img.exif?.aperture || 'Missing')} • ${esc(img.exif?.exposureTime || 'Missing')} • ISO ${esc(img.exif?.iso || 'Missing')} • ${esc(img.exif?.focalLength || 'Missing')}
+          </div>
+        </div>
+      </div>
+
+      ${img.reshootReason ? `
+        <div style="margin-top:10px; padding:9px 12px; border-radius:9px; background:#7F1D1D; color:#FEE2E2; font-size:0.82rem;">
+          <strong>Reshoot Requested (Visible to Collector):</strong> ${esc(img.reshootReason)}
+        </div>
+      ` : ''}
+
+      ${rightItem.warnings.length > 0 ? `
+        <div style="margin-top:10px; padding:8px 12px; border-radius:9px; background:#78350F; color:#FEF3C7; font-size:0.8rem;">
+          ${rightItem.warnings.map((w) => esc(w)).join(' • ')}
+        </div>
+      ` : ''}
+
+      <div class="review-controls-dark">
+        <div class="controls-grid" style="margin-top: 0;">
+          <div>
+            <span class="field-label">T / F (Independent of QA &amp; Zoom)</span>
+            <div class="tf-segment" style="background:#0D1117;">
+              <button type="button" class="tf-btn ${img.tf === 'T' ? 'active-t' : ''}" style="color:#E2E8F0;" data-rev-tf="T">T (True)</button>
+              <button type="button" class="tf-btn ${img.tf === 'F' ? 'active-f' : ''}" style="color:#E2E8F0;" data-rev-tf="F">F (False)</button>
+            </div>
+          </div>
+          <div>
+            <label class="field-label" for="rev-img-type">ImageType</label>
+            <select id="rev-img-type" class="select select-sm">
+              ${IMAGE_TYPES.map((t) => `<option value="${t.code}" ${img.imageType === t.code ? 'selected' : ''}>${t.code}</option>`).join('')}
+            </select>
+          </div>
+          <div>
+            <label class="field-label" for="rev-severity">Blur Severity</label>
+            <select id="rev-severity" class="select select-sm">
+              <option value="">-- Select Severity --</option>
+              ${BLUR_SEVERITIES.map((s) => `<option value="${s}" ${img.blurSeverity === s ? 'selected' : ''}>${s}</option>`).join('')}
+            </select>
+          </div>
+          <div>
+            <label class="field-label" for="rev-extent">Blur Extent</label>
+            <select id="rev-extent" class="select select-sm">
+              <option value="">-- Select Extent --</option>
+              ${BLUR_EXTENTS.map((ex) => `<option value="${ex}" ${img.blurExtent === ex ? 'selected' : ''}>${ex}</option>`).join('')}
+            </select>
+          </div>
+          <div>
+            <label class="field-label" for="rev-qa-status">Internal QA Decision</label>
+            <select id="rev-qa-status" class="select select-sm">
+              ${QA_STATUSES.map((st) => `<option value="${st}" ${img.qaStatus === st ? 'selected' : ''}>${st}</option>`).join('')}
+            </select>
+          </div>
+          <div style="display:flex; align-items:end; gap:8px;">
+            <label style="display:inline-flex; align-items:center; gap:6px; font-size:0.8rem; color:#F8FAFC; min-height:38px;">
+              <input id="rev-zoom-used" type="checkbox" ${img.zoomUsedAtCapture ? 'checked' : ''}>
+              Zoom used at capture
+            </label>
+          </div>
+        </div>
+
+        ${img.imageType === 'Bokeh' ? `
+          <div class="controls-grid">
+            <div>
+              <label class="field-label" for="rev-bokeh-str">Bokeh Strength (Required)</label>
+              <select id="rev-bokeh-str" class="select select-sm">
+                <option value="">-- Weak / Strong --</option>
+                ${BOKEH_STRENGTHS.map((s) => `<option value="${s}" ${img.bokehStrength === s ? 'selected' : ''}>${s}</option>`).join('')}
+              </select>
+            </div>
+            <div>
+              <label class="field-label" for="rev-bokeh-src">Bokeh Source (Required)</label>
+              <select id="rev-bokeh-src" class="select select-sm">
+                <option value="">-- Optical / Software --</option>
+                ${BOKEH_SOURCES.map((s) => `<option value="${s.code}" ${img.bokehSource === s.code ? 'selected' : ''}>${s.label}</option>`).join('')}
+              </select>
+            </div>
+            <div style="display:flex; align-items:end;">
+              <label style="display:inline-flex; align-items:center; gap:6px; font-size:0.79rem; color:#F8FAFC; min-height:38px;">
+                <input id="rev-bokeh-coexist" type="checkbox" ${img.bokehSubjectBlurCoexists ? 'checked' : ''}>
+                Subject blur also present
+              </label>
+            </div>
+          </div>
+        ` : ''}
+
+        <div class="controls-grid">
+          <div>
+            <label class="field-label" for="rev-bucket">Collection Bucket Override</label>
+            <select id="rev-bucket" class="select select-sm">
+              <option value="">Same as Set (${esc(set.collectionBucket || 'FoodDaily')})</option>
+              ${COLLECTION_BUCKETS.map((b) => `<option value="${b.code}" ${img.overrideBucket === b.code ? 'selected' : ''}>${esc(b.label)}</option>`).join('')}
+            </select>
+          </div>
+          <div>
+            <label class="field-label" for="rev-subject">Client Subject Override</label>
+            <select id="rev-subject" class="select select-sm">
+              <option value="">Same as Set (${esc(set.subjectCategory || 'UNRESOLVED')})</option>
+              ${SUBJECT_CATEGORIES.map((s) => `<option value="${s.code}" ${img.overrideSubject === s.code ? 'selected' : ''}>${s.code}</option>`).join('')}
+            </select>
+          </div>
+          <div>
+            <label class="field-label" for="rev-qa-note">Reviewer Note</label>
+            <input id="rev-qa-note" class="input input-sm" type="text" placeholder="Visible to reviewer & manifest QC Notes" value="${esc(img.qcNotes || '')}">
+          </div>
+        </div>
+
+        <div class="row-between" style="margin-top: 10px; padding-top: 10px; border-top: 1px solid #30363D;">
+          <div class="row-gap">
+            <label style="display:inline-flex; align-items:center; gap:6px; font-size:0.79rem; color:#F8FAFC;">
+              <input id="rev-borderline" type="checkbox" ${img.borderline ? 'checked' : ''}>
+              Borderline
+            </label>
+            <label style="display:inline-flex; align-items:center; gap:6px; font-size:0.79rem; color:#F8FAFC;">
+              <input id="rev-has-people" type="checkbox" ${img.hasIdentifiablePeople ? 'checked' : ''}>
+              Identifiable People
+            </label>
+            ${img.hasIdentifiablePeople ? `
+              <input id="rev-people-count" class="input input-sm mono" type="number" min="1" max="50" value="${Number(img.identifiablePeopleCount) || 1}" style="width:68px;" title="Identifiable people count">
+            ` : ''}
+            <label style="display:inline-flex; align-items:center; gap:6px; font-size:0.79rem; color:#F8FAFC;">
+              <input id="rev-has-pets" type="checkbox" ${img.hasIdentifiablePets ? 'checked' : ''}>
+              Identifiable Pet
+            </label>
+            <input id="rev-subject-ref" class="input input-sm mono" type="text" placeholder="Ref ID (P-001)" value="${esc(img.subjectRefId || '')}" style="width:120px;">
+            ${consentState.required && !consentState.satisfied ? `<span class="badge badge-danger">${esc(consentState.missingReason)}</span>` : ''}
+          </div>
+
+          <div class="row-gap">
+            <button id="btn-rev-reshoot" class="btn btn-danger btn-sm" type="button">Request Reshoot</button>
+            <button id="btn-rev-replace" class="btn btn-secondary btn-sm" type="button">Upload Replacement</button>
+            <input id="input-rev-replace" type="file" accept="image/jpeg,.jpg,.jpeg" class="sr-only">
+          </div>
+        </div>
+
+        ${secondState.required ? `
+          <div style="margin-top:10px; padding:10px; border-radius:9px; background:#1E293B; border:1px solid #475569;">
+            <div class="row-between" style="margin-bottom:6px;">
+              <strong style="font-size:0.82rem;">Second-Reviewer Queue (${secondState.resolved ? 'Resolved' : 'Required'})</strong>
+              <span style="font-size:0.75rem; color:#CBD5E1;">Primary QA: <span class="mono">${esc(img.qaReviewerId || activeReviewer)}</span></span>
+            </div>
+            <div class="controls-grid" style="margin-top:0;">
+              <div>
+                <label class="field-label" for="rev-2nd-id">2nd Reviewer ID (Must Differ)</label>
+                <input id="rev-2nd-id" class="input input-sm mono" type="text" placeholder="Reviewer-2" value="${esc(img.secondReviewerId || '')}">
+              </div>
+              <div>
+                <label class="field-label" for="rev-2nd-dec">2nd Reviewer Decision</label>
+                <select id="rev-2nd-dec" class="select select-sm">
+                  ${SECOND_REVIEW_DECISIONS.map((d) => `<option value="${d}" ${(img.secondReviewDecision || 'Pending') === d ? 'selected' : ''}>${d}</option>`).join('')}
+                </select>
+              </div>
+              ${img.secondReviewDecision === 'Disagree - Escalate' ? `
+                <div>
+                  <label class="field-label" for="rev-lead-id">Lead Reviewer ID</label>
+                  <input id="rev-lead-id" class="input input-sm mono" type="text" placeholder="Lead-1" value="${esc(img.leadReviewerId || '')}">
+                </div>
+                <div>
+                  <label class="field-label" for="rev-lead-dec">Lead Final Decision</label>
+                  <select id="rev-lead-dec" class="select select-sm">
+                    <option value="">-- Lead Decision --</option>
+                    <option value="Approve" ${img.leadDecision === 'Approve' ? 'selected' : ''}>Approve</option>
+                    <option value="Reshoot" ${img.leadDecision === 'Reshoot' ? 'selected' : ''}>Reshoot</option>
+                    <option value="Hold" ${img.leadDecision === 'Hold' ? 'selected' : ''}>Hold</option>
+                  </select>
+                </div>
+              ` : ''}
+            </div>
+          </div>
+        ` : ''}
+      </div>
+    </section>
+  `;
+}
+
+function renderPhotoCardHtml(set, item, allActive, setConsents) {
+  const img = item.image;
+  const exif = img.exif || {};
+  const thumb = state.thumbnails.get(img.id);
+  const fullIndex = allActive.findIndex((x) => x.imageId === img.id);
+  const secondState = getSecondReviewState(img);
+  const consentState = evaluateImageConsent(set, item, setConsents);
+
+  let exifBadgeClass = 'badge-warn';
+  let exifBadgeText = 'EXIF Warning';
+  if (exif.status === 'OK') {
+    exifBadgeClass = 'badge-pass';
+    exifBadgeText = 'EXIF OK';
+  } else if (exif.status === 'HEIC') {
+    exifBadgeClass = 'badge-danger';
+    exifBadgeText = 'HEIC (Needs .JPG)';
+  } else if (exif.status === 'Partial') {
+    exifBadgeClass = 'badge-warn';
+    exifBadgeText = 'EXIF Partial';
+  } else if (exif.status === 'Missing') {
+    exifBadgeClass = 'badge-danger';
+    exifBadgeText = 'EXIF Missing';
+  }
+
+  return `
+    <article class="photo-card ${item.errors.length > 0 || img.needsLegacyReview ? 'has-error' : ''}" data-image-card="${esc(img.id)}">
+      <div class="photo-card-grid">
+        <div class="photo-thumb-wrap">
+          ${thumb
+            ? `<img src="${thumb}" alt="${esc(item.fileName)}">`
+            : `<div class="thumb-placeholder">${esc(exif.format || 'IMAGE')}<br><span style="font-weight:400;">No Browser Preview</span></div>`
+          }
+        </div>
+
+        <div style="min-width: 0;">
+          <div class="row-between">
+            <div style="min-width: 0;">
+              <div class="photo-filename">${esc(item.fileName)}</div>
+              <div class="photo-orig-name">
+                Source: ${esc(img.originalFileName)} • ${formatBytes(img.byteLength)}
+                ${img.sha256 ? `• SHA256: <span class="mono">${esc(img.sha256.slice(0, 10))}</span>` : ''}
+                ${img.replacesImageId ? `• Replaces rejected ${esc(img.replacesImageId.slice(0, 12))}` : ''}
+              </div>
+            </div>
+            <div class="row-gap">
+              <span class="badge ${exifBadgeClass}">${esc(exifBadgeText)}</span>
+              <span class="badge ${img.qaStatus === 'Internally Approved' ? 'badge-pass' : (isImageRejectedOrHeld(img) ? 'badge-danger' : 'badge-warn')}">
+                ${esc(img.qaStatus || img.qcStatus || 'Awaiting QA')}
+              </span>
+              ${img.hasPreservedHeic ? `<span class="badge badge-info">HEIC Preserved (${esc(img.heicConversionStatus || 'Verified')})</span>` : ''}
+              ${img.needsLegacyReview ? '<span class="badge badge-danger">Legacy Review</span>' : ''}
+              ${!secondState.resolved ? '<span class="badge badge-warn">2nd Review Needed</span>' : ''}
+              ${consentState.required && !consentState.satisfied ? '<span class="badge badge-danger">Consent Missing</span>' : ''}
+            </div>
+          </div>
+
+          ${item.errors.length > 0 ? `
+            <div style="margin-top: 8px; padding: 7px 10px; border-radius: 8px; background: var(--danger-soft); color: var(--danger); font-size: 0.78rem; font-weight: 600;">
+              ${item.errors.map((e) => esc(e)).join(' • ')}
+            </div>
+          ` : ''}
+
+          ${img.similarityWarning ? `
+            <div style="margin-top: 6px; padding: 6px 10px; border-radius: 8px; background: var(--warn-soft); color: #92400E; font-size: 0.77rem;">
+              ${esc(img.similarityWarning)}
+            </div>
+          ` : ''}
+
+          ${img.reshootReason ? `
+            <div style="margin-top: 6px; padding: 6px 10px; border-radius: 8px; background: var(--danger-soft); color: var(--danger); font-size: 0.77rem;">
+              <strong>Reshoot Reason:</strong> ${esc(img.reshootReason)}
+            </div>
+          ` : ''}
+
+          ${item.unconvertedHeic ? `
+            <div style="margin-top: 8px;">
+              <button class="btn btn-warn btn-sm" type="button" data-attach-jpg="${esc(img.id)}">
+                Attach Converted EXIF-Verified .JPG &amp; Retain .HEIC
+              </button>
+              <input type="file" accept="image/jpeg,.jpg,.jpeg" class="sr-only" data-attach-jpg-input="${esc(img.id)}">
+            </div>
+          ` : ''}
+
+          <div class="controls-grid">
+            <div>
+              <span class="field-label">True / False</span>
+              <div class="tf-segment">
+                <button type="button" class="tf-btn ${img.tf === 'T' ? 'active-t' : ''}" data-set-tf="${esc(img.id)}" data-val="T">T (True)</button>
+                <button type="button" class="tf-btn ${img.tf === 'F' ? 'active-f' : ''}" data-set-tf="${esc(img.id)}" data-val="F">F (False)</button>
+              </div>
+            </div>
+
+            <div>
+              <label class="field-label" for="type-${esc(img.id)}">ImageType</label>
+              <select id="type-${esc(img.id)}" class="select select-sm" data-set-type="${esc(img.id)}">
+                ${IMAGE_TYPES.map((t) => `<option value="${t.code}" ${img.imageType === t.code ? 'selected' : ''}>${t.code}</option>`).join('')}
+              </select>
+            </div>
+
+            ${img.imageType === 'Bokeh' ? `
+              <div>
+                <label class="field-label" for="bstr-${esc(img.id)}">Bokeh Strength</label>
+                <select id="bstr-${esc(img.id)}" class="select select-sm" data-set-bokeh-strength="${esc(img.id)}">
+                  <option value="">-- Select --</option>
+                  ${BOKEH_STRENGTHS.map((s) => `<option value="${s}" ${img.bokehStrength === s ? 'selected' : ''}>${s}</option>`).join('')}
+                </select>
+              </div>
+              <div>
+                <label class="field-label" for="bsrc-${esc(img.id)}">Bokeh Source</label>
+                <select id="bsrc-${esc(img.id)}" class="select select-sm" data-set-bokeh-source="${esc(img.id)}">
+                  <option value="">-- Optical / Software --</option>
+                  ${BOKEH_SOURCES.map((s) => `<option value="${s.code}" ${img.bokehSource === s.code ? 'selected' : ''}>${s.label}</option>`).join('')}
+                </select>
+              </div>
+            ` : ''}
+          </div>
+
+          <div class="exif-strip">
+            <span class="exif-kv"><strong>Bucket:</strong> ${esc(item.effectiveBucket)}</span>
+            <span class="exif-kv"><strong>Subject:</strong> ${esc(item.effectiveSubject || 'Unresolved')}</span>
+            <span class="exif-kv"><strong>Aperture:</strong> ${esc(exif.aperture || 'Missing')}</span>
+            <span class="exif-kv"><strong>Shutter:</strong> ${esc(exif.exposureTime || 'Missing')}</span>
+            <span class="exif-kv"><strong>ISO:</strong> ${esc(exif.iso || 'Missing')}</span>
+            <span class="exif-kv"><strong>Focal:</strong> ${esc(exif.focalLength || 'Missing')}</span>
+          </div>
+
+          <details class="details-box" ${img.needsLegacyReview ? 'open' : ''}>
+            <summary>Overrides, Blur Severity/Extent, People/Pet Consent &amp; QA</summary>
+            <div class="controls-grid" style="margin-top: 8px;">
+              <div>
+                <label class="field-label">Bucket Override</label>
+                <select class="select select-sm" data-override-bucket="${esc(img.id)}">
+                  <option value="">Same as Set (${esc(set.collectionBucket || 'FoodDaily')})</option>
+                  ${COLLECTION_BUCKETS.map((b) => `<option value="${b.code}" ${img.overrideBucket === b.code ? 'selected' : ''}>${esc(b.label)}</option>`).join('')}
+                </select>
+              </div>
+              <div>
+                <label class="field-label">Client Subject Override</label>
+                <select class="select select-sm" data-override-subject="${esc(img.id)}">
+                  <option value="">Same as Set (${esc(set.subjectCategory || 'Unresolved')})</option>
+                  ${SUBJECT_CATEGORIES.map((s) => `<option value="${s.code}" ${img.overrideSubject === s.code ? 'selected' : ''}>${s.code}</option>`).join('')}
+                </select>
+              </div>
+              <div>
+                <label class="field-label">Lighting Override</label>
+                <select class="select select-sm" data-override-lighting="${esc(img.id)}">
+                  <option value="">Same as Set (${esc(set.lightingCategory)})</option>
+                  ${LIGHTING_CATEGORIES.map((l) => `<option value="${l.code}" ${img.overrideLighting === l.code ? 'selected' : ''}>${l.code}</option>`).join('')}
+                </select>
+              </div>
+              <div>
+                <label class="field-label">Device Override</label>
+                <select class="select select-sm" data-override-device="${esc(img.id)}">
+                  <option value="">Same as Set (${esc(set.deviceId)})</option>
+                  ${state.devices.map((d) => `<option value="${esc(d.deviceId)}" ${img.overrideDeviceId === d.deviceId ? 'selected' : ''}>${esc(d.deviceId)}</option>`).join('')}
+                </select>
+              </div>
+            </div>
+            ${img.needsLegacyReview ? `
+              <div style="margin-top:8px;">
+                <button class="btn btn-warn btn-sm" type="button" data-clear-legacy="${esc(img.id)}">Mark Legacy Fields Reviewed</button>
+              </div>
+            ` : ''}
+          </details>
+
+          <div class="photo-actions-row">
+            <div class="photo-actions-group">
+              <button class="btn btn-secondary btn-sm" type="button" data-move-up="${esc(img.id)}" ${fullIndex <= 0 ? 'disabled' : ''}>↑</button>
+              <button class="btn btn-secondary btn-sm" type="button" data-move-down="${esc(img.id)}" ${fullIndex >= allActive.length - 1 ? 'disabled' : ''}>↓</button>
+              <button class="btn btn-primary btn-sm" type="button" data-inspect-in-pane="${esc(img.id)}">Inspect in Split View</button>
+            </div>
+            <button class="btn btn-danger btn-sm" type="button" data-delete-image="${esc(img.id)}">Remove</button>
+          </div>
+        </div>
+      </div>
+    </article>
+  `;
+}
+
+async function applyImageUpdateWithReopen(img, patch) {
+  const updated = reopenReviewOnEdit(img, { ...img, ...patch });
+  if (updated.reviewReopenedAt && updated.reviewReopenedAt !== img.reviewReopenedAt) {
+    showToast('Label changed on reviewed image — QA & 2nd review reopened.', 'warn');
+  }
+  await db.updateImage(updated);
+  await refreshData();
+}
+
+function wireSetWorkspaceEvents(set, _validation, activeItems, rightItem) {
+  document.getElementById('btn-back-sets')?.addEventListener('click', () => {
+    state.activeSetId = null;
+    render();
+  });
+
+  document.getElementById('btn-promote-draft')?.addEventListener('click', async () => {
+    try {
+      const promoted = await db.promoteDraftSet(set.setId);
+      await refreshData();
+      state.activeSetId = promoted.setId;
+      state.selectedExportSetIds.add(promoted.setId);
+      showToast(`Assigned official ID ${promoted.setId}.`, 'pass');
+      render();
+    } catch (err) {
+      showToast(err.message, 'danger');
+    }
+  });
+
+  document.getElementById('btn-set-guide')?.addEventListener('click', () => {
+    openShootingGuideModal({
+      bucketCode: set.collectionBucket || 'FoodDaily',
+      lightingCode: set.lightingCategory || 'Daylight',
+      setFolderName: computeSetFolderName(set)
+    });
+  });
+
+  document.getElementById('btn-edit-set')?.addEventListener('click', () => openEditSetModal(set));
+  document.getElementById('btn-open-consent')?.addEventListener('click', () => openConsentModal(set));
+
+  document.getElementById('btn-delete-set')?.addEventListener('click', async () => {
+    if (!confirm(`Delete ${set.setId}? ${set.setId} will remain permanently retired and never reused.`)) return;
+    await db.deleteSet(set.setId);
+    await refreshData();
+    state.activeSetId = null;
+    showToast(`Deleted & retired ${set.setId}.`, 'warn');
+    render();
+  });
+
+  const photoInput = document.getElementById('input-import-photos');
+  const fileInput = document.getElementById('input-import-files');
+  document.getElementById('btn-import-photos')?.addEventListener('click', () => photoInput?.click());
+  document.getElementById('btn-import-files')?.addEventListener('click', () => fileInput?.click());
+
+  photoInput?.addEventListener('change', (e) => {
+    if (e.target.files?.length) handleFileImports(set, e.target.files);
+    e.target.value = '';
+  });
+  fileInput?.addEventListener('change', (e) => {
+    if (e.target.files?.length) handleFileImports(set, e.target.files);
+    e.target.value = '';
+  });
+
+  const dropzone = document.getElementById('import-dropzone');
+  dropzone?.addEventListener('dragover', (e) => {
+    e.preventDefault();
+    dropzone.classList.add('drag-over');
+  });
+  dropzone?.addEventListener('dragleave', () => dropzone.classList.remove('drag-over'));
+  dropzone?.addEventListener('drop', (e) => {
+    e.preventDefault();
+    dropzone.classList.remove('drag-over');
+    if (e.dataTransfer?.files?.length) handleFileImports(set, e.dataTransfer.files);
+  });
+
+  viewRoot.querySelectorAll('[data-photo-filter]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      state.photoFilter = btn.dataset.photoFilter;
+      renderSetWorkspace(set.setId);
+    });
+  });
+
+  document.getElementById('btn-toggle-review-pane')?.addEventListener('click', () => {
+    state.reviewPane.expanded = !state.reviewPane.expanded;
+    renderSetWorkspace(set.setId);
+  });
+
+  // Synchronized pan/scroll in One-Screen Review Split Pane
+  const leftVp = document.getElementById('rev-left-viewport');
+  const rightVp = document.getElementById('rev-right-viewport');
+  if (leftVp && rightVp) {
+    let syncing = false;
+    const syncScroll = (src, dst) => {
+      if (syncing) return;
+      syncing = true;
+      dst.scrollLeft = src.scrollLeft;
+      dst.scrollTop = src.scrollTop;
+      requestAnimationFrame(() => { syncing = false; });
+    };
+    leftVp.addEventListener('scroll', () => syncScroll(leftVp, rightVp));
+    rightVp.addEventListener('scroll', () => syncScroll(rightVp, leftVp));
+  }
+
+  viewRoot.querySelectorAll('[data-rev-zoom]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      state.reviewPane.zoom = Number(btn.dataset.revZoom);
+      renderSetWorkspace(set.setId);
+    });
+  });
+
+  viewRoot.querySelectorAll('[data-pick-review-right]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      state.reviewPane.rightId = btn.dataset.pickReviewRight;
+      renderSetWorkspace(set.setId);
+    });
+  });
+
+  document.getElementById('rev-left-select')?.addEventListener('change', (e) => {
+    state.reviewPane.leftId = e.target.value;
+    renderSetWorkspace(set.setId);
+  });
+
+  if (rightItem) {
+    const rImg = rightItem.image;
+    const activeReviewer = state.meta?.activeReviewerId || 'Reviewer-1';
+
+    viewRoot.querySelectorAll('[data-rev-tf]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        await applyImageUpdateWithReopen(rImg, { tf: btn.dataset.revTf });
+        renderSetWorkspace(set.setId);
+      });
+    });
+
+    document.getElementById('rev-img-type')?.addEventListener('change', async (e) => {
+      const val = e.target.value;
+      const patch = { imageType: val };
+      if (val !== 'Bokeh') {
+        patch.bokehStrength = null;
+        patch.bokehSource = null;
+      }
+      if (val === 'Sharp') {
+        patch.blurSeverity = 'Not Applicable';
+        patch.blurExtent = 'Not Applicable';
+      }
+      if (val === 'Zoom') {
+        patch.zoomUsedAtCapture = true;
+      }
+      await applyImageUpdateWithReopen(rImg, patch);
+      renderSetWorkspace(set.setId);
+    });
+
+    document.getElementById('rev-severity')?.addEventListener('change', async (e) => {
+      await applyImageUpdateWithReopen(rImg, { blurSeverity: e.target.value });
+      renderSetWorkspace(set.setId);
+    });
+
+    document.getElementById('rev-extent')?.addEventListener('change', async (e) => {
+      await applyImageUpdateWithReopen(rImg, { blurExtent: e.target.value });
+      renderSetWorkspace(set.setId);
+    });
+
+    document.getElementById('rev-qa-status')?.addEventListener('change', async (e) => {
+      const qaStatus = e.target.value;
+      await db.updateImage({
+        ...rImg,
+        qaStatus,
+        qcStatus: qaStatus === 'Internally Approved' ? 'Pass' : (qaStatus === 'Needs Reshoot' ? 'Needs Re-shoot' : 'Pending'),
+        qaReviewerId: rImg.qaReviewerId || activeReviewer,
+        revision: (Number(rImg.revision) || 1) + 1
+      });
+      await refreshData();
+      renderSetWorkspace(set.setId);
+    });
+
+    document.getElementById('rev-zoom-used')?.addEventListener('change', async (e) => {
+      await db.updateImage({ ...rImg, zoomUsedAtCapture: e.target.checked });
+      await refreshData();
+    });
+
+    document.getElementById('rev-bokeh-str')?.addEventListener('change', async (e) => {
+      await applyImageUpdateWithReopen(rImg, { bokehStrength: e.target.value || null });
+      renderSetWorkspace(set.setId);
+    });
+
+    document.getElementById('rev-bokeh-src')?.addEventListener('change', async (e) => {
+      await applyImageUpdateWithReopen(rImg, { bokehSource: e.target.value || null });
+      renderSetWorkspace(set.setId);
+    });
+
+    document.getElementById('rev-bokeh-coexist')?.addEventListener('change', async (e) => {
+      await db.updateImage({ ...rImg, bokehSubjectBlurCoexists: e.target.checked });
+      await refreshData();
+      renderSetWorkspace(set.setId);
+    });
+
+    document.getElementById('rev-bucket')?.addEventListener('change', async (e) => {
+      await applyImageUpdateWithReopen(rImg, { overrideBucket: e.target.value || null });
+      renderSetWorkspace(set.setId);
+    });
+
+    document.getElementById('rev-subject')?.addEventListener('change', async (e) => {
+      await applyImageUpdateWithReopen(rImg, { overrideSubject: e.target.value || null });
+      renderSetWorkspace(set.setId);
+    });
+
+    document.getElementById('rev-qa-note')?.addEventListener('change', async (e) => {
+      await db.updateImage({ ...rImg, qcNotes: e.target.value.trim() });
+      await refreshData();
+      showToast('Reviewer note saved.', 'pass', 1600);
+    });
+
+    document.getElementById('rev-borderline')?.addEventListener('change', async (e) => {
+      await db.updateImage({ ...rImg, borderline: e.target.checked });
+      await refreshData();
+      renderSetWorkspace(set.setId);
+    });
+
+    document.getElementById('rev-has-people')?.addEventListener('change', async (e) => {
+      await db.updateImage({
+        ...rImg,
+        hasIdentifiablePeople: e.target.checked,
+        identifiablePeopleCount: e.target.checked ? (Number(rImg.identifiablePeopleCount) || 1) : 0
+      });
+      await refreshData();
+      renderSetWorkspace(set.setId);
+    });
+
+    document.getElementById('rev-people-count')?.addEventListener('change', async (e) => {
+      await db.updateImage({
+        ...rImg,
+        identifiablePeopleCount: Math.max(1, Number(e.target.value) || 1)
+      });
+      await refreshData();
+      renderSetWorkspace(set.setId);
+    });
+
+    document.getElementById('rev-has-pets')?.addEventListener('change', async (e) => {
+      await db.updateImage({ ...rImg, hasIdentifiablePets: e.target.checked });
+      await refreshData();
+      renderSetWorkspace(set.setId);
+    });
+
+    document.getElementById('rev-subject-ref')?.addEventListener('change', async (e) => {
+      await db.updateImage({ ...rImg, subjectRefId: e.target.value.trim() });
+      await refreshData();
+      showToast('Anonymous subject reference saved.', 'pass', 1500);
+    });
+
+    document.getElementById('btn-rev-reshoot')?.addEventListener('click', async () => {
+      const reason = prompt('Enter reshoot reason visible to the collector:', rImg.reshootReason || 'Subject blur / focus miss — please reshoot');
+      if (reason === null) return;
+      await db.updateImage({
+        ...rImg,
+        qaStatus: 'Needs Reshoot',
+        qcStatus: 'Needs Re-shoot',
+        reshootReason: reason.trim() || 'Reshoot requested',
+        qaReviewerId: rImg.qaReviewerId || activeReviewer,
+        revision: (Number(rImg.revision) || 1) + 1
+      });
+      await refreshData();
+      showToast('Reshoot requested. Upload replacement to keep original traceable.', 'warn');
+      renderSetWorkspace(set.setId);
+    });
+
+    const replaceInput = document.getElementById('input-rev-replace');
+    document.getElementById('btn-rev-replace')?.addEventListener('click', () => replaceInput?.click());
+    replaceInput?.addEventListener('change', async (e) => {
+      const file = e.target.files?.[0];
+      e.target.value = '';
+      if (!file) return;
+      await handleRejectedReplacement(set, rImg, file);
+    });
+
+    document.getElementById('rev-2nd-id')?.addEventListener('change', async (e) => {
+      await db.updateImage({ ...rImg, secondReviewerId: e.target.value.trim() });
+      await refreshData();
+      renderSetWorkspace(set.setId);
+    });
+
+    document.getElementById('rev-2nd-dec')?.addEventListener('change', async (e) => {
+      await db.updateImage({ ...rImg, secondReviewDecision: e.target.value });
+      await refreshData();
+      renderSetWorkspace(set.setId);
+    });
+
+    document.getElementById('rev-lead-id')?.addEventListener('change', async (e) => {
+      await db.updateImage({ ...rImg, leadReviewerId: e.target.value.trim() });
+      await refreshData();
+      renderSetWorkspace(set.setId);
+    });
+
+    document.getElementById('rev-lead-dec')?.addEventListener('change', async (e) => {
+      const leadDecision = e.target.value;
+      const patch = { leadDecision };
+      if (leadDecision === 'Approve') patch.qaStatus = 'Internally Approved';
+      else if (leadDecision === 'Reshoot') patch.qaStatus = 'Needs Reshoot';
+      else if (leadDecision === 'Hold') patch.qaStatus = 'Hold - Review';
+      await db.updateImage({ ...rImg, ...patch });
+      await refreshData();
+      renderSetWorkspace(set.setId);
+    });
+  }
+
+  // Photo list card handlers
+  const getImg = (id) => state.images.find((x) => x.id === id);
+
+  viewRoot.querySelectorAll('[data-inspect-in-pane]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      state.reviewPane.expanded = true;
+      state.reviewPane.rightId = btn.dataset.inspectInPane;
+      renderSetWorkspace(set.setId);
+      viewRoot.querySelector('.review-workspace')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    });
+  });
+
+  viewRoot.querySelectorAll('[data-set-tf]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const img = getImg(btn.dataset.setTf);
+      if (img) {
+        await applyImageUpdateWithReopen(img, { tf: btn.dataset.val });
+        renderSetWorkspace(set.setId);
+      }
+    });
+  });
+
+  viewRoot.querySelectorAll('[data-set-type]').forEach((sel) => {
+    sel.addEventListener('change', async () => {
+      const img = getImg(sel.dataset.setType);
+      if (!img) return;
+      const patch = { imageType: sel.value };
+      if (sel.value !== 'Bokeh') {
+        patch.bokehStrength = null;
+        patch.bokehSource = null;
+      }
+      if (sel.value === 'Sharp') {
+        patch.blurSeverity = 'Not Applicable';
+        patch.blurExtent = 'Not Applicable';
+      }
+      if (sel.value === 'Zoom') patch.zoomUsedAtCapture = true;
+      await applyImageUpdateWithReopen(img, patch);
+      renderSetWorkspace(set.setId);
+    });
+  });
+
+  viewRoot.querySelectorAll('[data-set-bokeh-strength]').forEach((sel) => {
+    sel.addEventListener('change', async () => {
+      const img = getImg(sel.dataset.setBokehStrength);
+      if (img) {
+        await applyImageUpdateWithReopen(img, { bokehStrength: sel.value || null });
+        renderSetWorkspace(set.setId);
+      }
+    });
+  });
+
+  viewRoot.querySelectorAll('[data-set-bokeh-source]').forEach((sel) => {
+    sel.addEventListener('change', async () => {
+      const img = getImg(sel.dataset.setBokehSource);
+      if (img) {
+        await applyImageUpdateWithReopen(img, { bokehSource: sel.value || null });
+        renderSetWorkspace(set.setId);
+      }
+    });
+  });
+
+  viewRoot.querySelectorAll('[data-override-bucket]').forEach((sel) => {
+    sel.addEventListener('change', async () => {
+      const img = getImg(sel.dataset.overrideBucket);
+      if (img) {
+        await applyImageUpdateWithReopen(img, { overrideBucket: sel.value || null });
+        renderSetWorkspace(set.setId);
+      }
+    });
+  });
+
+  viewRoot.querySelectorAll('[data-override-subject]').forEach((sel) => {
+    sel.addEventListener('change', async () => {
+      const img = getImg(sel.dataset.overrideSubject);
+      if (img) {
+        await applyImageUpdateWithReopen(img, { overrideSubject: sel.value || null });
+        renderSetWorkspace(set.setId);
+      }
+    });
+  });
+
+  viewRoot.querySelectorAll('[data-override-lighting]').forEach((sel) => {
+    sel.addEventListener('change', async () => {
+      const img = getImg(sel.dataset.overrideLighting);
+      if (img) {
+        await applyImageUpdateWithReopen(img, { overrideLighting: sel.value || null });
+        renderSetWorkspace(set.setId);
+      }
+    });
+  });
+
+  viewRoot.querySelectorAll('[data-override-device]').forEach((sel) => {
+    sel.addEventListener('change', async () => {
+      const img = getImg(sel.dataset.overrideDevice);
+      if (img) {
+        await applyImageUpdateWithReopen(img, { overrideDeviceId: sel.value || null });
+        renderSetWorkspace(set.setId);
+      }
+    });
+  });
+
+  viewRoot.querySelectorAll('[data-clear-legacy]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const img = getImg(btn.dataset.clearLegacy);
+      if (img) {
+        await db.updateImage({ ...img, needsLegacyReview: false });
+        await refreshData();
+        renderSetWorkspace(set.setId);
+      }
+    });
+  });
+
+  viewRoot.querySelectorAll('[data-move-up]').forEach((btn) => {
+    btn.addEventListener('click', () => reorderImage(set.setId, btn.dataset.moveUp, -1));
+  });
+
+  viewRoot.querySelectorAll('[data-move-down]').forEach((btn) => {
+    btn.addEventListener('click', () => reorderImage(set.setId, btn.dataset.moveDown, 1));
+  });
+
+  viewRoot.querySelectorAll('[data-delete-image]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      await db.deleteImage(btn.dataset.deleteImage);
+      await refreshData();
+      showToast('Photo removed & remaining files re-sequenced.', 'info');
+      renderSetWorkspace(set.setId);
+    });
+  });
+
+  viewRoot.querySelectorAll('[data-attach-jpg]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const id = btn.dataset.attachJpg;
+      viewRoot.querySelector(`[data-attach-jpg-input="${CSS.escape(id)}"]`)?.click();
+    });
+  });
+
+  viewRoot.querySelectorAll('[data-attach-jpg-input]').forEach((inp) => {
+    inp.addEventListener('change', async (e) => {
+      const file = e.target.files?.[0];
+      const id = inp.dataset.attachJpgInput;
+      e.target.value = '';
+      if (file) await handleHeicReplacement(set.setId, id, file);
+    });
+  });
+}
+
+async function handleFileImports(set, fileList) {
+  const files = Array.from(fileList);
+  if (files.length === 0) return;
+
+  const existingSetImages = state.images.filter((i) => i.setId === set.setId && !isImageSuperseded(i));
+  let nextSort = state.images
+    .filter((i) => i.setId === set.setId)
+    .reduce((m, i) => Math.max(m, Number(i.sortOrder) || 0), 0);
+  let hasSharpAlready = existingSetImages.some((i) => i.imageType === 'Sharp');
+  let prevFingerprint = existingSetImages.length > 0
+    ? existingSetImages[existingSetImages.length - 1].thumbFingerprint || null
+    : null;
+
+  let importedCount = 0;
+  let heicCount = 0;
+  let exifWarnCount = 0;
+  let similarityWarnCount = 0;
+
+  for (const file of files) {
+    try {
+      const rawBuffer = await file.arrayBuffer();
+      const rawBytes = new Uint8Array(rawBuffer);
+      const exif = parseImageBinary(rawBytes, file.name);
+      const sha256 = sha256Hex(rawBytes);
+
+      let thumbUrl = null;
+      if (exif.format === 'JPEG' || exif.format === 'PNG' || exif.format === 'WebP') {
+        thumbUrl = await createUiThumbnail(rawBuffer, file.type || 'image/jpeg');
+      } else if (exif.format === 'HEIC') {
+        thumbUrl = await createUiThumbnail(rawBuffer, 'image/heic');
+      }
+
+      const fp = thumbUrl ? await computeThumbnailFingerprint(thumbUrl) : null;
+      let similarityWarning = null;
+      if (fp && prevFingerprint) {
+        const sim = computeSimilarityScore(prevFingerprint, fp);
+        if (sim >= 0.92) {
+          similarityWarning = `Consecutive shot looks ${(sim * 100).toFixed(0)}% similar to previous photo — vary scene, pose, distance, or framing.`;
+          similarityWarnCount++;
+        }
+      }
+      if (fp) prevFingerprint = fp;
+
+      nextSort++;
+      const assignSharp = !hasSharpAlready && exif.format === 'JPEG';
+      if (assignSharp) hasSharpAlready = true;
+
+      const imageRecord = {
+        id: generateUid('img'),
+        setId: set.setId,
+        originalFileName: file.name,
+        byteLength: rawBytes.length,
+        sha256,
+        sortOrder: nextSort,
+        importedAt: new Date().toISOString(),
+        tf: assignSharp ? 'T' : 'F',
+        imageType: assignSharp ? 'Sharp' : 'Defocus',
+        bokehStrength: null,
+        bokehSource: null,
+        blurSeverity: assignSharp ? 'Not Applicable' : 'Moderate',
+        blurExtent: assignSharp ? 'Not Applicable' : 'Global',
+        zoomUsedAtCapture: false,
+        overrideBucket: null,
+        overrideSubject: null,
+        overrideLighting: null,
+        overrideDeviceId: null,
+        borderline: false,
+        qaStatus: 'Awaiting QA',
+        qcStatus: 'Pending',
+        qcNotes: '',
+        hasIdentifiablePeople: set.subjectCategory === 'People' || set.subjectCategory === 'PeopleGroup',
+        identifiablePeopleCount: set.subjectCategory === 'PeopleGroup' ? 2 : (set.subjectCategory === 'People' ? 1 : 0),
+        hasIdentifiablePets: false,
+        hasPreservedHeic: false,
+        thumbFingerprint: fp,
+        similarityWarning,
+        revision: 1,
+        exif
+      };
+
+      await db.addImageWithBinary({ imageRecord, rawBuffer, thumbnailDataUrl: thumbUrl });
+      importedCount++;
+      if (exif.status === 'HEIC') heicCount++;
+      else if (exif.status !== 'OK') exifWarnCount++;
+    } catch (err) {
+      showToast(`Import failed on ${file.name}: ${err.message}. Incomplete Set will not be marked Ready.`, 'danger', 5000);
+    }
+  }
+
+  await refreshData();
+  if (heicCount > 0) {
+    showToast(`Imported ${importedCount} file(s). ${heicCount} HEIC detected — convert preserving EXIF.`, 'warn', 4500);
+  } else if (exifWarnCount > 0 || similarityWarnCount > 0) {
+    showToast(`Imported ${importedCount} file(s). ${exifWarnCount} EXIF warn, ${similarityWarnCount} near-duplicate warning.`, 'warn', 4200);
+  } else if (importedCount > 0) {
+    showToast(`Imported ${importedCount} untouched photo(s) with verified EXIF.`, 'pass');
+  }
+  renderSetWorkspace(set.setId);
+}
+
+async function handleRejectedReplacement(set, rejectedImg, file) {
+  const rawBuffer = await file.arrayBuffer();
+  const rawBytes = new Uint8Array(rawBuffer);
+  const exif = parseImageBinary(rawBytes, file.name);
+  if (exif.format !== 'JPEG') {
+    showToast('Replacement file must be a genuine .JPG.', 'danger');
+    return;
+  }
+  const thumbUrl = await createUiThumbnail(rawBuffer, 'image/jpeg');
+  const replacementRecord = {
+    ...rejectedImg,
+    id: generateUid('img'),
+    originalFileName: file.name,
+    byteLength: rawBytes.length,
+    sha256: sha256Hex(rawBytes),
+    importedAt: new Date().toISOString(),
+    qaStatus: 'Awaiting QA',
+    qcStatus: 'Pending',
+    reshootReason: '',
+    secondReviewerId: '',
+    secondReviewDecision: 'Pending',
+    leadReviewerId: '',
+    leadDecision: '',
+    supersededByImageId: null,
+    replacesImageId: rejectedImg.id,
+    revision: 1,
+    exif
+  };
+  await db.replaceRejectedImageWithTraceability({
+    rejectedImage: rejectedImg,
+    replacementRecord,
+    replacementRawBuffer: rawBuffer,
+    replacementThumbnailDataUrl: thumbUrl
+  });
+  await refreshData();
+  state.reviewPane.rightId = replacementRecord.id;
+  showToast('Replacement uploaded. Rejected original retained in traceable history.', 'pass');
+  renderSetWorkspace(set.setId);
+}
+
+async function handleHeicReplacement(setId, imageId, file) {
+  const existing = state.images.find((i) => i.id === imageId);
+  if (!existing) return;
+
+  const newRawBuffer = await file.arrayBuffer();
+  const newBytes = new Uint8Array(newRawBuffer);
+  const newExif = parseImageBinary(newBytes, file.name);
+  const ver = verifyHeicToJpgConversion(existing.exif, newExif, file.name);
+  if (newExif.format !== 'JPEG') {
+    showToast(ver.note, 'danger', 4500);
+    return;
+  }
+
+  const preservedHeicBuffer = await db.getRawFileBuffer(imageId);
+  const newThumb = await createUiThumbnail(newRawBuffer, 'image/jpeg');
+  const updatedRecord = {
+    ...existing,
+    originalFileName: file.name,
+    byteLength: newBytes.length,
+    sha256: sha256Hex(newBytes),
+    hasPreservedHeic: Boolean(preservedHeicBuffer),
+    heicConversionStatus: ver.status,
+    heicConversionNote: ver.note,
+    exif: newExif
+  };
+
+  await db.replaceImageWithConvertedJpg({
+    imageId,
+    updatedImageRecord: updatedRecord,
+    newRawBuffer,
+    newThumbnailDataUrl: newThumb,
+    preservedHeicFileName: existing.originalFileName,
+    preservedHeicBuffer
+  });
+
+  await refreshData();
+  showToast(ver.note, ver.verified ? 'pass' : 'warn', 4500);
+  renderSetWorkspace(setId);
+}
+
+async function reorderImage(setId, imageId, delta) {
+  const setImages = state.images
+    .filter((i) => i.setId === setId && !isImageSuperseded(i))
+    .sort((a, b) => (a.sortOrder || 0) - (b.sortOrder || 0));
+  const idx = setImages.findIndex((i) => i.id === imageId);
+  const targetIdx = idx + delta;
+  if (idx < 0 || targetIdx < 0 || targetIdx >= setImages.length) return;
+
+  const moved = setImages[idx];
+  setImages[idx] = setImages[targetIdx];
+  setImages[targetIdx] = moved;
+
+  const updated = setImages.map((img, i) => ({ ...img, sortOrder: i + 1 }));
+  await db.updateImagesBatch(updated);
+  await refreshData();
+  renderSetWorkspace(setId);
+}
+
+/* ============================================================================
+ * VIEW 2: NEW SET (WITH MONTHLY BUCKETS & PHOTO GUIDE)
+ * ========================================================================== */
+function renderNewSetView() {
+  const usedSetIds = new Set(state.meta?.usedSetIds || []);
+  const retiredSetIds = new Set(state.meta?.retiredSetIds || []);
+  for (const s of state.sets) {
+    if (!s.isDraft) usedSetIds.add(s.setId);
+  }
+  const activeAlloc = state.allocations.find(
+    (a) => a.deviceId === state.newSetDraft.deviceId && a.status !== 'completed'
+  );
+  let nextPreviewId = '';
+  let rangeWarning = '';
+  if (activeAlloc) {
+    const locked = new Set([...usedSetIds, ...retiredSetIds]);
+    let cur = Math.max(Number(activeAlloc.startNumber), Number(activeAlloc.nextNumber));
+    while (cur <= Number(activeAlloc.endNumber) && locked.has(`Set${String(cur).padStart(4, '0')}`)) cur++;
+    if (cur <= Number(activeAlloc.endNumber)) {
+      nextPreviewId = `Set${String(cur).padStart(4, '0')}`;
+    } else {
+      nextPreviewId = 'Draft (Range Exhausted)';
+      rangeWarning = `Assigned range Set${String(activeAlloc.startNumber).padStart(4, '0')}-Set${String(activeAlloc.endNumber).padStart(4, '0')} is full. Creating will save a Draft Set until a new range is assigned.`;
+    }
+  } else {
+    const nextAlloc = allocateNextSetId(state.meta?.nextSetNumber || 1, Array.from(new Set([...usedSetIds, ...retiredSetIds])));
+    nextPreviewId = nextAlloc.setId;
+  }
+
+  const selectedBucket = BUCKET_MAP[state.newSetDraft.collectionBucket] || COLLECTION_BUCKETS[0];
+  const previewFolder = computeSetFolderName({
+    setId: nextPreviewId.startsWith('Draft') ? 'DraftSet' : nextPreviewId,
+    subjectCategory: state.newSetDraft.subjectCategory,
+    lightingCategory: state.newSetDraft.lightingCategory,
+    deviceId: state.newSetDraft.deviceId
+  });
+
+  viewRoot.innerHTML = `
+    <div class="card stack-md">
+      <div class="section-header" style="margin-bottom: 0;">
+        <div>
+          <h2 class="section-title">Create New Collection Set</h2>
+          <p class="section-subtitle">
+            Next ID: <strong class="mono">${esc(nextPreviewId)}</strong>
+            ${activeAlloc ? ` • Assigned Range: Set${String(activeAlloc.startNumber).padStart(4, '0')}-Set${String(activeAlloc.endNumber).padStart(4, '0')}` : ' • Global Counter'}
+          </p>
+        </div>
+        <button id="btn-newset-guide" class="btn btn-secondary btn-sm" type="button">Before You Shoot: Photo Guide</button>
+      </div>
+
+      ${rangeWarning ? `
+        <div style="padding:10px 12px; border-radius:10px; background:var(--warn-soft); color:#92400E; font-size:0.82rem; font-weight:600;">
+          ${esc(rangeWarning)}
+        </div>
+      ` : ''}
+
+      <div class="folder-preview-box">
+        <span class="folder-preview-label">Client Delivery Folder Name (Bucket: ${esc(selectedBucket.label)})</span>
+        <span class="folder-preview-value">${esc(previewFolder)}</span>
+      </div>
+
+      <div>
+        <span class="field-label">1. Monthly Collection Bucket (28,000 Plan)</span>
+        <div class="chip-grid">
+          ${COLLECTION_BUCKETS.map((b) => `
+            <button type="button" class="chip-option ${state.newSetDraft.collectionBucket === b.code ? 'selected' : ''}" data-pick-bucket="${b.code}">
+              <span class="chip-code">${esc(b.label)}</span>
+              <span class="chip-desc">${b.targetImages.toLocaleString()} target (${b.planningSets} Sets)</span>
+            </button>
+          `).join('')}
+        </div>
+      </div>
+
+      <div>
+        <span class="field-label">2. Client Subject Folder Code (${selectedBucket.code === 'Architecture' ? 'Select Valid Client Code — Never Architecture' : 'Mapped from Bucket'})</span>
+        ${selectedBucket.code === 'Architecture' ? `
+          <div style="margin-bottom:8px; padding:10px 12px; border-radius:10px; background:var(--accent-soft); color:#1E3A8A; font-size:0.8rem;">
+            ${esc(selectedBucket.guidance)}
+          </div>
+          <div class="chip-grid">
+            ${ARCHITECTURE_SUBJECT_PROMPTS.map((ap) => `
+              <button type="button" class="chip-option ${state.newSetDraft.subjectCategory === ap.code ? 'selected' : ''}" data-pick-subject="${ap.code}">
+                <span class="chip-code">${ap.code}</span>
+                <span class="chip-desc">${esc(ap.hint)}</span>
+              </button>
+            `).join('')}
+            <button type="button" class="chip-option ${state.newSetDraft.subjectCategory === '' ? 'selected' : ''}" data-pick-subject="">
+              <span class="chip-code">Hold for Clarification</span>
+              <span class="chip-desc">Leave unresolved until reviewer assigns a client code (stays out of delivery).</span>
+            </button>
+          </div>
+        ` : `
+          <div class="chip-grid">
+            ${SUBJECT_CATEGORIES.filter((s) => selectedBucket.allowedSubjects.includes(s.code)).map((s) => `
+              <button type="button" class="chip-option ${state.newSetDraft.subjectCategory === s.code ? 'selected' : ''}" data-pick-subject="${s.code}">
+                <span class="chip-code">${s.code}</span>
+                <span class="chip-desc">${esc(s.desc)}</span>
+              </button>
+            `).join('')}
+          </div>
+        `}
+      </div>
+
+      <div>
+        <span class="field-label">3. Lighting Category</span>
+        <div class="chip-grid">
+          ${LIGHTING_CATEGORIES.map((l) => `
+            <button type="button" class="chip-option ${state.newSetDraft.lightingCategory === l.code ? 'selected' : ''}" data-pick-lighting="${l.code}">
+              <span class="chip-code">${l.code}</span>
+              <span class="chip-desc">${esc(l.desc)}</span>
+            </button>
+          `).join('')}
+        </div>
+      </div>
+
+      <div>
+        <span class="field-label">4. Registered Capture Device</span>
+        <div class="chip-grid">
+          ${state.devices.map((d) => `
+            <button type="button" class="chip-option ${state.newSetDraft.deviceId === d.deviceId ? 'selected' : ''}" data-pick-device="${esc(d.deviceId)}">
+              <span class="chip-code mono">${esc(d.deviceId)}</span>
+              <span class="chip-desc">${esc(d.manufacturer)} ${esc(d.model)}</span>
+            </button>
+          `).join('')}
+        </div>
+      </div>
+
+      <div>
+        <label class="field-label" for="input-new-set-notes">Optional Scene / Collector Notes</label>
+        <input id="input-new-set-notes" class="input" type="text" placeholder="e.g., Outdoor cafe table, shaded afternoon" value="${esc(state.newSetDraft.notes)}">
+      </div>
+
+      <button id="btn-create-set" class="btn btn-primary btn-block" type="button">
+        Create ${esc(previewFolder)} &amp; Import Photos
+      </button>
+    </div>
+  `;
+
+  document.getElementById('btn-newset-guide')?.addEventListener('click', () => {
+    openShootingGuideModal({
+      bucketCode: state.newSetDraft.collectionBucket,
+      lightingCode: state.newSetDraft.lightingCategory,
+      setFolderName: previewFolder
+    });
+  });
+
+  viewRoot.querySelectorAll('[data-pick-bucket]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const code = btn.dataset.pickBucket;
+      state.newSetDraft.collectionBucket = code;
+      const b = BUCKET_MAP[code];
+      state.newSetDraft.subjectCategory = b ? b.defaultClientSubject : '';
+      renderNewSetView();
+    });
+  });
+
+  viewRoot.querySelectorAll('[data-pick-subject]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      state.newSetDraft.subjectCategory = btn.dataset.pickSubject;
+      renderNewSetView();
+    });
+  });
+
+  viewRoot.querySelectorAll('[data-pick-lighting]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      state.newSetDraft.lightingCategory = btn.dataset.pickLighting;
+      renderNewSetView();
+    });
+  });
+
+  viewRoot.querySelectorAll('[data-pick-device]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      state.newSetDraft.deviceId = btn.dataset.pickDevice;
+      renderNewSetView();
+    });
+  });
+
+  document.getElementById('input-new-set-notes')?.addEventListener('input', (e) => {
+    state.newSetDraft.notes = e.target.value;
+  });
+
+  document.getElementById('btn-create-set')?.addEventListener('click', async () => {
+    const created = await db.createSet(state.newSetDraft);
+    state.newSetDraft.notes = '';
+    await refreshData();
+    if (!created.isDraft) state.selectedExportSetIds.add(created.setId);
+    state.activeSetId = created.setId;
+    state.tab = 'sets';
+    document.querySelectorAll('.nav-item').forEach((btn) => {
+      btn.classList.toggle('active', btn.dataset.tab === 'sets');
+    });
+    showToast(
+      created.isDraft
+        ? `Saved Draft Set ${created.setId} (range exhausted).`
+        : `Created ${computeSetFolderName(created)}.`,
+      created.isDraft ? 'warn' : 'pass'
+    );
+    render();
+  });
+}
+
+/* ============================================================================
+ * VIEW 3: QUOTAS, PACE & DUAL-AXIS PROJECT DASHBOARD
+ * ========================================================================== */
+function renderQuotasView() {
+  const mode = state.meta?.quotaMode || 'batch';
+  const approvalBasis = state.meta?.approvalBasis || 'all_eligible';
+  const zoomPct = Number(state.meta?.zoomTargetPct) || 10;
+  const campaign = state.meta?.campaign || {};
+
+  const metrics = computeQuotaMetrics({
+    sets: state.sets,
+    images: state.images,
+    devices: state.devices,
+    allocations: state.allocations,
+    deliveryRevisions: state.deliveryRevisions,
+    campaign,
+    zoomPct,
+    mode,
+    approvalBasis
+  });
+
+  const targetSum = metrics.blurRows.reduce((acc, r) => acc + r.targetPct, 0);
+  const basisLabel = approvalBasis === 'client_accepted'
+    ? 'Client Accepted Only'
+    : (approvalBasis === 'internal_qa' ? 'Internally Approved Only' : 'All Eligible (Planning Preview)');
+
+  viewRoot.innerHTML = `
+    <div class="card">
+      <div class="section-header">
+        <div>
+          <h2 class="section-title">Project &amp; Quota Dashboard</h2>
+          <p class="section-subtitle">
+            Approval Basis: <strong>${esc(basisLabel)}</strong> •
+            ${campaign.lastMergedAt ? `Last Merged: <strong>${esc(campaign.lastMergedBatch || '')}</strong> (${esc(formatShortDate(campaign.lastMergedAt))})` : 'Local Coordinator State'}
+          </p>
+        </div>
+        <div class="row-gap">
+          <select id="sel-approval-basis" class="select select-sm" style="width:auto;">
+            <option value="all_eligible" ${approvalBasis === 'all_eligible' ? 'selected' : ''}>Basis: All Eligible</option>
+            <option value="internal_qa" ${approvalBasis === 'internal_qa' ? 'selected' : ''}>Basis: Internal QA Approved</option>
+            <option value="client_accepted" ${approvalBasis === 'client_accepted' ? 'selected' : ''}>Basis: Client Accepted</option>
+          </select>
+          <div class="tf-segment">
+            <button type="button" class="tf-btn ${mode === 'batch' ? 'active-f' : ''}" data-quota-mode="batch">Batch %</button>
+            <button type="button" class="tf-btn ${mode === 'project' ? 'active-f' : ''}" data-quota-mode="project">28k Target</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="stat-tiles">
+        <div class="stat-tile">
+          <div class="stat-tile-num">${metrics.campaignPace.approvedCount.toLocaleString()}</div>
+          <div class="stat-tile-label">Approved (${esc(basisLabel)})</div>
+        </div>
+        <div class="stat-tile">
+          <div class="stat-tile-num">${metrics.campaignPace.remainingTarget.toLocaleString()}</div>
+          <div class="stat-tile-label">Remaining to 28,000</div>
+        </div>
+        <div class="stat-tile">
+          <div class="stat-tile-num">${metrics.campaignPace.remainingDays}d</div>
+          <div class="stat-tile-label">Remaining (${metrics.campaignPace.plannedDays}d plan)</div>
+        </div>
+        <div class="stat-tile">
+          <div class="stat-tile-num">${metrics.campaignPace.requiredDailyPace.toLocaleString()}/d</div>
+          <div class="stat-tile-label">Needed (Start: ${metrics.campaignPace.startingDailyPace}/d)</div>
+        </div>
+      </div>
+
+      <div class="exif-strip" style="margin-top: 12px;">
+        <span><strong>Imported:</strong> ${metrics.pipeline.imported}</span>
+        <span><strong>Awaiting QA:</strong> ${metrics.pipeline.awaitingQa}</span>
+        <span><strong>Reshoot/Hold:</strong> ${metrics.pipeline.reshoot}</span>
+        <span><strong>Internally Approved:</strong> ${metrics.pipeline.internallyApproved}</span>
+        <span><strong>Unique Delivered:</strong> ${metrics.pipeline.uniqueDelivered}</span>
+        <span><strong>Client Accepted:</strong> ${metrics.pipeline.clientAccepted}</span>
+        <span><strong>Client Rejected:</strong> ${metrics.pipeline.clientRejected}</span>
+        <span><strong>Client Pending:</strong> ${metrics.pipeline.clientPending}</span>
+        <span><strong>Client Acceptance (98% target):</strong> ${metrics.pipeline.clientAdjudicated > 0 ? `${metrics.pipeline.clientAccepted}/${metrics.pipeline.clientAdjudicated} = ${metrics.pipeline.clientAcceptancePct}%` : 'Awaiting client decisions'}</span>
+      </div>
+
+      ${metrics.largestShortfall ? `
+        <div style="margin-top: 10px; padding: 10px 12px; border-radius: 10px; background: var(--accent-soft); border: 1px solid #BFDBFE; font-size: 0.82rem; color: #1E3A8A;">
+          <strong>Largest Bucket Shortfall:</strong> ${esc(metrics.largestShortfall.label)} (${metrics.largestShortfall.remaining.toLocaleString()} remaining of ${metrics.largestShortfall.targetImages.toLocaleString()}).
+          ${metrics.upcomingForShortfall.length > 0
+            ? `Active assignments covering it: ${metrics.upcomingForShortfall.map((a) => `${a.collectorId} (${a.deviceId})`).join(', ')}.`
+            : 'No upcoming assignment reserved yet — issue a range in Coordinator tab.'}
+        </div>
+      ` : ''}
+    </div>
+
+    <div class="quota-grid" style="margin-top: 14px;">
+      <section class="card">
+        <div class="section-header">
+          <div>
+            <h3 class="section-title">View 1: 9 Monthly Collection Buckets (28,000)</h3>
+            <p class="section-subtitle">Planning baseline: ${metrics.planningSetsBaseline.toLocaleString()} Sets @ 8/Set • Tap any bucket to inspect Sets</p>
+          </div>
+        </div>
+        <div>
+          ${metrics.bucketRows.map((b) => {
+            const fillPct = Math.min(100, b.pctOfBucket);
+            return `
+              <div class="quota-row">
+                <div class="quota-row-top">
+                  <button type="button" class="quota-drill-btn" data-drill-type="bucket" data-drill-code="${esc(b.code)}">
+                    ${esc(b.label)}
+                  </button>
+                  <span class="mono"><strong>${b.count.toLocaleString()}</strong> / ${b.targetImages.toLocaleString()} (${b.pctOfBucket}%)</span>
+                </div>
+                <div class="progress-track">
+                  <div class="progress-fill" style="width: ${fillPct}%"></div>
+                </div>
+                ${b.code === 'PeoplePlan' ? `
+                  <div class="row-between" style="margin-top:8px; padding:8px; border-radius:8px; background:var(--surface-subtle); font-size:0.78rem;">
+                    <span>
+                      Individuals (<strong>People</strong>): <strong class="mono">${metrics.peopleSubcategories.individualCount}</strong>
+                      ${metrics.peopleSubcategories.individualSubtarget ? `/ ${metrics.peopleSubcategories.individualSubtarget}` : '(unset)'}
+                      • Groups (<strong>PeopleGroup</strong>): <strong class="mono">${metrics.peopleSubcategories.groupCount}</strong>
+                      ${metrics.peopleSubcategories.groupSubtarget ? `/ ${metrics.peopleSubcategories.groupSubtarget}` : '(unset)'}
+                      ${metrics.peopleSubcategories.missingSubcategoryFlag ? ' <span class="badge badge-warn">Missing Indiv/Group</span>' : ''}
+                    </span>
+                    <button id="btn-edit-people-subtargets" class="btn btn-secondary btn-sm" type="button">Edit Subtargets</button>
+                  </div>
+                ` : ''}
+              </div>
+            `;
+          }).join('')}
+        </div>
+      </section>
+
+      <section class="card">
+        <div class="section-header">
+          <div>
+            <h3 class="section-title">View 2: 9 Client Subjects (≤25% Cap, Cover All 9)</h3>
+            <p class="section-subtitle">
+              ${metrics.allNineSubjectsCovered ? 'All 9 client subjects covered' : `Missing subjects: ${metrics.missingClientSubjects.join(', ')}`}
+              ${metrics.unresolvedSubjectCount > 0 ? ` • ${metrics.unresolvedSubjectCount} held/unresolved` : ''}
+            </p>
+          </div>
+          <span class="badge ${metrics.allNineSubjectsCovered ? 'badge-pass' : 'badge-warn'}">
+            ${9 - metrics.missingClientSubjects.length}/9 Covered
+          </span>
+        </div>
+
+        <div>
+          ${metrics.subjectRows.map((s) => {
+            const barClass = s.status === 'over-cap' ? 'danger' : (s.status === 'near-cap' ? 'warn' : 'pass');
+            return `
+              <div class="quota-row">
+                <div class="quota-row-top">
+                  <span>
+                    <button type="button" class="quota-drill-btn" data-drill-type="subject" data-drill-code="${esc(s.code)}">${esc(s.code)}</button>
+                    ${s.status === 'over-cap' ? '<span class="badge badge-danger">Over 25% Cap</span>' : (s.projectedRisk ? '<span class="badge badge-warn">Projected Risk</span>' : '')}
+                    ${s.missingCoverage ? '<span class="badge badge-neutral">0 yet</span>' : ''}
+                  </span>
+                  <span class="mono"><strong>${s.count.toLocaleString()}</strong> / ${s.projectCapCount.toLocaleString()} max • ${s.displayPct}%</span>
+                </div>
+                <div class="progress-track">
+                  <div class="progress-fill ${barClass}" style="width: ${Math.min(100, (s.displayPct / 25) * 100)}%"></div>
+                </div>
+              </div>
+            `;
+          }).join('')}
+        </div>
+      </section>
+    </div>
+
+    <div class="quota-grid" style="margin-top: 14px;">
+      <section class="card">
+        <div class="section-header">
+          <div>
+            <h3 class="section-title">7 Blur Families (${targetSum.toFixed(1)}%)</h3>
+            <p class="section-subtitle">
+              Denominator: <strong>${metrics.totalBlurEffectImages}</strong> blur / ${metrics.totalImages} total
+              (${metrics.clearNonBlurCount} Sharp+Macro excluded, ${metrics.unexplainedRemainder} remainder)
+            </p>
+          </div>
+          <select id="sel-blur-denom" class="select select-sm" style="width:auto;">
+            <option value="blur_only" ${metrics.blurDenominatorMode === 'blur_only' ? 'selected' : ''}>Denom: Blur Effects Only</option>
+            <option value="all_approved" ${metrics.blurDenominatorMode === 'all_approved' ? 'selected' : ''}>Denom: All Approved</option>
+          </select>
+        </div>
+
+        <div style="padding: 10px 12px; border-radius: 10px; background: var(--surface-subtle); border: 1px solid var(--border); margin-bottom: 10px;">
+          <div class="row-between" style="font-size: 0.8rem; font-weight: 600;">
+            <label for="slider-zoom-target">Zoom Blur Target (10%–15%; counts ImageType=Zoom only, never T/Sharp zoom captures)</label>
+            <span id="zoom-slider-label" class="mono">${zoomPct}%</span>
+          </div>
+          <input id="slider-zoom-target" type="range" min="10" max="15" step="0.5" value="${zoomPct}" style="width: 100%; margin-top: 6px;">
+        </div>
+
+        <div>
+          ${metrics.blurRows.map((b) => `
+            <div class="quota-row">
+              <div class="quota-row-top">
+                <span><strong>${esc(b.label)}</strong> <span class="mono" style="color:var(--ink-muted);">(${b.numerator}/${b.denominator})</span></span>
+                <span class="mono"><strong>${b.displayPct}%</strong> / ${b.targetPct}%</span>
+              </div>
+              <div class="progress-track">
+                <div class="progress-fill" style="width: ${Math.min(100, b.displayPct)}%"></div>
+              </div>
+            </div>
+          `).join('')}
+        </div>
+
+        <div class="exif-strip" style="margin-top: 12px;">
+          <span><strong>Bokeh:</strong> Weak ${metrics.bokehBreakdown.weak} • Strong ${metrics.bokehBreakdown.strong} • Optical ${metrics.bokehBreakdown.optical} • Software ${metrics.bokehBreakdown.software}</span>
+          <span><strong>Zoom-at-Capture flag:</strong> ${metrics.zoomUsedCount} total</span>
+        </div>
+      </section>
+
+      <section class="card">
+        <div class="section-header">
+          <div>
+            <h3 class="section-title">5 Lighting Minimums, Diversity &amp; Device Balance</h3>
+            <p class="section-subtitle">
+              ${metrics.deviceDiversity.modelCount} model(s) across ${metrics.deviceDiversity.manufacturerCount} manufacturer(s)
+              • Subject Diversity: People=${metrics.subjectDiversity.People}, Group=${metrics.subjectDiversity.PeopleGroup}, Animal=${metrics.subjectDiversity.Animal} (≥5 refs target)
+            </p>
+          </div>
+          <span class="badge ${metrics.deviceDiversity.compliant ? 'badge-pass' : 'badge-warn'}">
+            ${metrics.deviceDiversity.compliant ? 'Multi-Brand OK' : 'Need ≥3 Models / ≥2 Brands'}
+          </span>
+        </div>
+
+        <div>
+          ${metrics.lightingRows.map((l) => `
+            <div class="quota-row">
+              <div class="quota-row-top">
+                <span>
+                  <strong>${esc(l.code)}</strong>
+                  ${l.status === 'below-min' ? '<span class="badge badge-warn">Below Min</span>' : ''}
+                </span>
+                <span class="mono">${l.numerator}/${l.denominator} • <strong>${l.displayPct}%</strong> (${l.ruleType === 'approx' ? `~${l.minPct}%` : `≥${l.minPct}%`})</span>
+              </div>
+              <div class="progress-track">
+                <div class="progress-fill ${l.status === 'below-min' ? 'warn' : 'pass'}" style="width: ${Math.min(100, l.displayPct)}%"></div>
+              </div>
+            </div>
+          `).join('')}
+        </div>
+
+        <div class="table-scroll" style="margin-top: 12px;">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>Device</th>
+                <th>Total</th>
+                <th>T/F</th>
+                <th>People</th>
+                <th>DailyObj</th>
+                <th>Distant</th>
+                <th>Bokeh</th>
+                <th>Defocus</th>
+              </tr>
+            </thead>
+            <tbody>
+              ${metrics.deviceRows.map((d) => `
+                <tr>
+                  <td><strong class="mono">${esc(d.deviceId)}</strong><br><span style="font-size:0.72rem; color:var(--ink-muted);">${esc(d.manufacturer)} ${esc(d.model)}</span></td>
+                  <td class="mono"><strong>${d.total}</strong></td>
+                  <td class="mono">${d.tCount}/${d.fCount}</td>
+                  <td class="mono">${(d.bySubject.People || 0) + (d.bySubject.PeopleGroup || 0)}</td>
+                  <td class="mono">${d.bySubject.DailyObject || 0}</td>
+                  <td class="mono">${d.bySubject.Distant || 0}</td>
+                  <td class="mono">${d.byBlurType.Bokeh || 0}</td>
+                  <td class="mono">${d.byBlurType.Defocus || 0}</td>
+                </tr>
+              `).join('')}
+            </tbody>
+          </table>
+        </div>
+      </section>
+    </div>
+  `;
+
+  document.getElementById('sel-approval-basis')?.addEventListener('change', async (e) => {
+    await db.setMetaKey('approvalBasis', e.target.value);
+    await refreshData();
+    renderQuotasView();
+  });
+
+  viewRoot.querySelectorAll('[data-quota-mode]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      await db.setMetaKey('quotaMode', btn.dataset.quotaMode);
+      await refreshData();
+      renderQuotasView();
+    });
+  });
+
+  document.getElementById('sel-blur-denom')?.addEventListener('change', async (e) => {
+    const nextCamp = { ...campaign, blurDenominatorMode: e.target.value };
+    await db.setMetaKey('campaign', nextCamp);
+    await refreshData();
+    renderQuotasView();
+  });
+
+  const zoomSlider = document.getElementById('slider-zoom-target');
+  zoomSlider?.addEventListener('input', (e) => {
+    const lbl = document.getElementById('zoom-slider-label');
+    if (lbl) lbl.textContent = `${e.target.value}%`;
+  });
+  zoomSlider?.addEventListener('change', async (e) => {
+    await db.setMetaKey('zoomTargetPct', Number(e.target.value));
+    await refreshData();
+    renderQuotasView();
+  });
+
+  document.getElementById('btn-edit-people-subtargets')?.addEventListener('click', async () => {
+    const indStr = prompt('Enter Individual People subtarget (leave blank to unset):', campaign.peopleIndividualSubtarget ?? '');
+    if (indStr === null) return;
+    const grpStr = prompt('Enter PeopleGroup subtarget (leave blank to unset):', campaign.peopleGroupSubtarget ?? '');
+    if (grpStr === null) return;
+    const nextCamp = {
+      ...campaign,
+      peopleIndividualSubtarget: indStr.trim() ? Number(indStr) : null,
+      peopleGroupSubtarget: grpStr.trim() ? Number(grpStr) : null
+    };
+    await db.setMetaKey('campaign', nextCamp);
+    await refreshData();
+    renderQuotasView();
+  });
+
+  viewRoot.querySelectorAll('[data-drill-type]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const kind = btn.dataset.drillType;
+      const code = btn.dataset.drillCode;
+      const row = kind === 'bucket'
+        ? metrics.bucketRows.find((b) => b.code === code)
+        : metrics.subjectRows.find((s) => s.code === code);
+      const setIds = row?.setIds || [];
+      openModal(`
+        <div class="section-header">
+          <div>
+            <h2 class="section-title">Drill-Down: ${esc(row?.label || code)}</h2>
+            <p class="section-subtitle">${setIds.length} contributing Set(s) • ${row?.count || 0} counted image(s)</p>
+          </div>
+          <button id="btn-close-modal" class="btn btn-ghost btn-sm" type="button">Close</button>
+        </div>
+        ${setIds.length === 0 ? '<p style="font-size:0.86rem; color:var(--ink-muted);">No Sets match this category under the selected approval basis.</p>' : `
+          <div class="stack-sm">
+            ${setIds.map((sid) => {
+              const sObj = state.sets.find((s) => s.setId === sid);
+              return `
+                <div class="row-between" style="padding:9px 12px; border:1px solid var(--border); border-radius:9px;">
+                  <span class="mono" style="font-weight:700;">${esc(sObj ? computeSetFolderName(sObj) : sid)}</span>
+                  <button class="btn btn-secondary btn-sm" type="button" data-jump-set="${esc(sid)}">Open Set</button>
+                </div>
+              `;
+            }).join('')}
+          </div>
+        `}
+      `);
+      document.getElementById('btn-close-modal')?.addEventListener('click', closeModal);
+      modalPanel.querySelectorAll('[data-jump-set]').forEach((jBtn) => {
+        jBtn.addEventListener('click', () => {
+          closeModal();
+          state.activeSetId = jBtn.dataset.jumpSet;
+          setActiveTab('sets');
+        });
+      });
+    });
+  });
+}
+
+/* ============================================================================
+ * VIEW 4: COORDINATOR, DEVICES, DELIVERY & SUPABASE HUB
+ * ========================================================================== */
+function renderDevicesAndExportView() {
+  const tabs = [
+    ['coordinator', 'Coordinator & Ranges'],
+    ['devices', `Devices (${state.devices.length})`],
+    ['delivery', 'Delivery & Backups'],
+    ['supabase', 'Supabase Sync']
+  ];
+
+  viewRoot.innerHTML = `
+    <div class="subtab-bar" role="tablist">
+      ${tabs.map(([id, label]) => `
+        <button type="button" class="subtab-btn ${state.exportSubTab === id ? 'active' : ''}" data-subtab="${id}">${esc(label)}</button>
+      `).join('')}
+    </div>
+    <div id="subtab-content"></div>
+  `;
+
+  viewRoot.querySelectorAll('[data-subtab]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      state.exportSubTab = btn.dataset.subtab;
+      renderDevicesAndExportView();
+    });
+  });
+
+  const subRoot = document.getElementById('subtab-content');
+  if (state.exportSubTab === 'coordinator') renderCoordinatorSubtab(subRoot);
+  else if (state.exportSubTab === 'devices') renderDevicesSubtab(subRoot);
+  else if (state.exportSubTab === 'delivery') renderDeliverySubtab(subRoot);
+  else renderSupabaseSubtab(subRoot);
+}
+
+function renderCoordinatorSubtab(container) {
+  const camp = state.meta?.campaign || {};
+  const openConflicts = state.conflicts.filter((c) => c.status === 'Open');
+
+  container.innerHTML = `
+    <div class="card">
+      <div class="section-header">
+        <div>
+          <h2 class="section-title">Campaign Schedule &amp; Coordinator Ledger</h2>
+          <p class="section-subtitle">
+            ${camp.lastMergedAt ? `Last merged: ${esc(camp.lastMergedBatch || '')} at ${esc(formatShortDate(camp.lastMergedAt))}` : 'No external batch merges yet'}
+          </p>
+        </div>
+      </div>
+      <form id="form-campaign-dates" class="controls-grid" style="margin-top:0; align-items:end;">
+        <div>
+          <label class="field-label" for="camp-start">Campaign Start</label>
+          <input id="camp-start" class="input input-sm mono" type="date" value="${esc(camp.startDate || '')}">
+        </div>
+        <div>
+          <label class="field-label" for="camp-end">Campaign End</label>
+          <input id="camp-end" class="input input-sm mono" type="date" value="${esc(camp.endDate || '')}">
+        </div>
+        <div>
+          <label class="field-label" for="camp-days">Planned Days</label>
+          <input id="camp-days" class="input input-sm mono" type="number" min="1" max="180" value="${Number(camp.plannedDays) || 30}">
+        </div>
+        <div>
+          <button class="btn btn-primary btn-sm btn-block" type="submit">Save Campaign Dates</button>
+        </div>
+      </form>
+    </div>
+
+    <div class="card" style="margin-top: 14px;">
+      <div class="section-header">
+        <div>
+          <h2 class="section-title">Authoritative Set ID Range Ledger (${state.allocations.length})</h2>
+          <p class="section-subtitle">Reserve non-overlapping 4-digit Set ID ranges per phone/collector &amp; issue offline assignment files</p>
+        </div>
+        <div class="row-gap">
+          <button id="btn-import-assignment" class="btn btn-secondary btn-sm" type="button">Import Assignment (Phone)</button>
+          <input id="input-import-assignment" type="file" accept=".json,application/json" class="sr-only">
+        </div>
+      </div>
+
+      <form id="form-reserve-range" class="controls-grid" style="margin-top:0; align-items:end;">
+        <div>
+          <label class="field-label" for="al-collector">Collector</label>
+          <input id="al-collector" class="input input-sm" type="text" required value="Collector-1">
+        </div>
+        <div>
+          <label class="field-label" for="al-device">Device</label>
+          <select id="al-device" class="select select-sm">
+            ${state.devices.map((d) => `<option value="${esc(d.deviceId)}">${esc(d.deviceId)} (${esc(d.model)})</option>`).join('')}
+          </select>
+        </div>
+        <div>
+          <label class="field-label" for="al-bucket">Bucket</label>
+          <select id="al-bucket" class="select select-sm">
+            ${COLLECTION_BUCKETS.map((b) => `<option value="${b.code}">${esc(b.label)}</option>`).join('')}
+          </select>
+        </div>
+        <div>
+          <label class="field-label" for="al-start">Start #</label>
+          <input id="al-start" class="input input-sm mono" type="number" min="1" max="9999" required value="${Number(state.meta?.nextSetNumber) || 1}">
+        </div>
+        <div>
+          <label class="field-label" for="al-end">End #</label>
+          <input id="al-end" class="input input-sm mono" type="number" min="1" max="9999" required value="${(Number(state.meta?.nextSetNumber) || 1) + 19}">
+        </div>
+        <div>
+          <button class="btn btn-primary btn-sm btn-block" type="submit">Reserve Range</button>
+        </div>
+      </form>
+
+      ${state.allocations.length > 0 ? `
+        <div class="stack-sm" style="margin-top: 12px;">
+          ${state.allocations.map((a) => `
+            <div class="row-between" style="padding:10px 12px; border:1px solid var(--border); border-radius:10px; background:var(--surface-subtle);">
+              <div>
+                <div class="mono" style="font-weight:700; font-size:0.86rem;">
+                  Set${String(a.startNumber).padStart(4, '0')}–Set${String(a.endNumber).padStart(4, '0')} • ${esc(a.deviceId)} • ${esc(a.collectorId)}
+                </div>
+                <div style="font-size:0.75rem; color:var(--ink-muted);">
+                  Bucket: ${esc(BUCKET_MAP[a.bucket]?.label || a.bucket)} • Next: Set${String(a.nextNumber).padStart(4, '0')} • Status: ${esc(a.status)}
+                </div>
+              </div>
+              <div class="row-gap">
+                <button class="btn btn-secondary btn-sm" type="button" data-export-assignment="${esc(a.id)}">Export Assignment JSON</button>
+                <button class="btn btn-danger btn-sm" type="button" data-delete-alloc="${esc(a.id)}">Remove</button>
+              </div>
+            </div>
+          `).join('')}
+        </div>
+      ` : ''}
+    </div>
+
+    <div class="card" style="margin-top: 14px;">
+      <div class="section-header">
+        <div>
+          <h2 class="section-title">Offline Return Packages &amp; Idempotent Merge</h2>
+          <p class="section-subtitle">Export phone return JSON or merge collector returns safely (hash/revision conflict detection)</p>
+        </div>
+        <div class="row-gap">
+          <button id="btn-export-return" class="btn btn-secondary btn-sm" type="button">Export Return Package (Phone)</button>
+          <button id="btn-merge-return" class="btn btn-primary btn-sm" type="button">Merge Return Package</button>
+          <input id="input-merge-return" type="file" accept=".json,application/json" class="sr-only">
+        </div>
+      </div>
+
+      ${openConflicts.length > 0 ? `
+        <div class="stack-sm">
+          <strong style="font-size:0.85rem; color:var(--danger);">Conflict Resolution Queue (${openConflicts.length} Open)</strong>
+          ${openConflicts.map((cf) => `
+            <div class="blocker-item">
+              <div class="blocker-item-title">${esc(cf.kind)} • ${esc(cf.setId || '')} ${esc(cf.imageId || '')}</div>
+              <div class="blocker-item-fix">${esc(cf.reason)}</div>
+              <div class="row-gap" style="margin-top:8px;">
+                <button class="btn btn-secondary btn-sm" type="button" data-resolve-conflict="${esc(cf.id)}" data-action="keep_existing">Keep Existing</button>
+                <button class="btn btn-warn btn-sm" type="button" data-resolve-conflict="${esc(cf.id)}" data-action="accept_incoming">Accept Incoming Metadata</button>
+              </div>
+            </div>
+          `).join('')}
+        </div>
+      ` : '<p style="font-size:0.83rem; color:var(--ink-muted); margin:0;">Zero open merge conflicts.</p>'}
+    </div>
+
+    <div class="card" style="margin-top: 14px;">
+      <div class="section-header">
+        <div>
+          <h2 class="section-title">Client Adjudication Tracking</h2>
+          <p class="section-subtitle">Import client acceptance/rejection decisions JSON against exact frozen delivery revisions</p>
+        </div>
+        <div class="row-gap">
+          <button id="btn-import-client-dec" class="btn btn-secondary btn-sm" type="button">Import Client Decisions JSON</button>
+          <input id="input-import-client-dec" type="file" accept=".json,application/json" class="sr-only">
+        </div>
+      </div>
+      <p style="font-size:0.8rem; color:var(--ink-secondary); margin:0;">
+        Format: <span class="mono">[{"revisionId":"REV_...","imageId":"img_...","decision":"Accepted"|"Rejected","reason":"..."}]</span>
+      </p>
+    </div>
+  `;
+
+  document.getElementById('form-campaign-dates')?.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const nextCamp = {
+      ...camp,
+      startDate: document.getElementById('camp-start').value,
+      endDate: document.getElementById('camp-end').value,
+      plannedDays: Math.max(1, Number(document.getElementById('camp-days').value) || 30)
+    };
+    await db.setMetaKey('campaign', nextCamp);
+    await refreshData();
+    showToast('Campaign dates saved.', 'pass');
+    renderCoordinatorSubtab(container);
+  });
+
+  document.getElementById('form-reserve-range')?.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    try {
+      const alloc = reserveSetIdRange({
+        allocations: state.allocations,
+        usedSetIds: state.meta?.usedSetIds || [],
+        retiredSetIds: state.meta?.retiredSetIds || [],
+        collectorId: document.getElementById('al-collector').value,
+        deviceId: document.getElementById('al-device').value,
+        bucket: document.getElementById('al-bucket').value,
+        startNumber: document.getElementById('al-start').value,
+        endNumber: document.getElementById('al-end').value
+      });
+      await db.saveAllocation(alloc);
+      await refreshData();
+      showToast(`Reserved Set${String(alloc.startNumber).padStart(4, '0')}-Set${String(alloc.endNumber).padStart(4, '0')}.`, 'pass');
+      renderCoordinatorSubtab(container);
+    } catch (err) {
+      showToast(err.message, 'danger', 4500);
+    }
+  });
+
+  container.querySelectorAll('[data-export-assignment]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const alloc = state.allocations.find((a) => a.id === btn.dataset.exportAssignment);
+      if (!alloc) return;
+      const json = buildAssignmentFile({
+        campaign: camp,
+        devices: state.devices,
+        allocation: alloc
+      });
+      triggerDownload(json, `Assignment_${alloc.deviceId}_Set${String(alloc.startNumber).padStart(4, '0')}.json`, 'application/json');
+      showToast('Assignment JSON exported.', 'pass');
+    });
+  });
+
+  container.querySelectorAll('[data-delete-alloc]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      await db.deleteAllocation(btn.dataset.deleteAlloc);
+      await refreshData();
+      renderCoordinatorSubtab(container);
+    });
+  });
+
+  const impAssInp = document.getElementById('input-import-assignment');
+  document.getElementById('btn-import-assignment')?.addEventListener('click', () => impAssInp?.click());
+  impAssInp?.addEventListener('change', async (e) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    try {
+      const parsed = parseAssignmentFile(await file.text());
+      for (const dev of (parsed.allDevices || parsed.devices || [])) {
+        await db.saveDevice(dev);
+      }
+      await db.saveAllocation(parsed.allocation);
+      await refreshData();
+      showToast(`Imported assignment for ${parsed.allocation.deviceId}.`, 'pass');
+      renderCoordinatorSubtab(container);
+    } catch (err) {
+      showToast(err.message, 'danger');
+    }
+  });
+
+  document.getElementById('btn-export-return')?.addEventListener('click', () => {
+    const pkg = buildReturnPackage({
+      collectorId: state.meta?.activeCollectorId || 'Collector-1',
+      deviceId: state.devices[0]?.deviceId || 'D01',
+      sets: state.sets,
+      images: state.images,
+      consents: state.consents,
+      usedSetIds: state.meta?.usedSetIds || [],
+      retiredSetIds: state.meta?.retiredSetIds || []
+    });
+    triggerDownload(JSON.stringify(pkg, null, 2), `ACES_Return_${pkg.batchId}.json`, 'application/json');
+    showToast('Exported collector return package JSON.', 'pass');
+  });
+
+  const mergeInp = document.getElementById('input-merge-return');
+  document.getElementById('btn-merge-return')?.addEventListener('click', () => mergeInp?.click());
+  mergeInp?.addEventListener('change', async (e) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    try {
+      const pkg = JSON.parse(await file.text());
+      const merged = mergeCoordinatorReturn({
+        currentSets: state.sets,
+        currentImages: state.images,
+        currentConsents: state.consents,
+        usedSetIds: state.meta?.usedSetIds || [],
+        retiredSetIds: state.meta?.retiredSetIds || [],
+        conflicts: state.conflicts,
+        returnPkg: pkg
+      });
+      await db.applyCoordinatorMergeResult(merged);
+      await refreshData();
+      showToast(
+        `Merged ${merged.summary.batchId}: +${merged.summary.setsAdded} Sets, +${merged.summary.imagesAdded} imgs, ${merged.summary.skippedDuplicates} duplicates skipped, ${merged.summary.conflictsCreated} conflict(s).`,
+        merged.summary.conflictsCreated > 0 ? 'warn' : 'pass',
+        5000
+      );
+      renderCoordinatorSubtab(container);
+    } catch (err) {
+      showToast(err.message, 'danger');
+    }
+  });
+
+  container.querySelectorAll('[data-resolve-conflict]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const conflict = state.conflicts.find((c) => c.id === btn.dataset.resolveConflict);
+      if (!conflict) return;
+      const res = resolveConflictRecord({
+        conflict,
+        currentSets: state.sets,
+        currentImages: state.images,
+        action: btn.dataset.action
+      });
+      for (const s of res.sets) await db.updateSet(s);
+      await db.updateImagesBatch(res.images);
+      await db.saveConflict(res.resolvedConflict);
+      await refreshData();
+      showToast(`Conflict resolved (${btn.dataset.action}).`, 'pass');
+      renderCoordinatorSubtab(container);
+    });
+  });
+
+  const decInp = document.getElementById('input-import-client-dec');
+  document.getElementById('btn-import-client-dec')?.addEventListener('click', () => decInp?.click());
+  decInp?.addEventListener('change', async (e) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    try {
+      const decisions = JSON.parse(await file.text());
+      const res = mergeClientDecisions({
+        images: state.images,
+        deliveryRevisions: state.deliveryRevisions,
+        decisions: Array.isArray(decisions) ? decisions : (decisions.decisions || [])
+      });
+      await db.updateImagesBatch(res.images);
+      await refreshData();
+      showToast(`Matched ${res.matched} client decision(s) (${res.unmatched} unmatched).`, 'pass');
+    } catch (err) {
+      showToast(err.message, 'danger');
+    }
+  });
+}
+
+function renderDevicesSubtab(container) {
+  const nextDevNum = state.devices.reduce((max, d) => {
+    const m = String(d.deviceId).match(/^D(\d+)$/i);
+    return m ? Math.max(max, Number(m[1])) : max;
+  }, 0) + 1;
+  const suggestedDeviceId = `D${String(nextDevNum).padStart(2, '0')}`;
+  const uniqueBrands = new Set(state.devices.map((d) => (d.manufacturer || '').trim().toLowerCase()).filter(Boolean));
+  const diversityOk = state.devices.length >= 3 && uniqueBrands.size >= 2;
+
+  container.innerHTML = `
+    <div class="card">
+      <div class="section-header">
+        <div>
+          <h2 class="section-title">Central Phone Register (${state.devices.length})</h2>
+          <p class="section-subtitle">Project requires ≥3 distinct models across ≥2 manufacturers</p>
+        </div>
+        <span class="badge ${diversityOk ? 'badge-pass' : 'badge-warn'}">
+          ${diversityOk ? 'Multi-Brand Compliant' : `${state.devices.length}/3 Models • ${uniqueBrands.size}/2 Brands`}
+        </span>
+      </div>
+
+      <div class="stack-sm">
+        ${state.devices.map((d) => `
+          <div style="padding: 10px 12px; border: 1px solid var(--border); border-radius: 11px; background: var(--surface-subtle);">
+            <div class="controls-grid" style="margin-top: 0; align-items: end;">
+              <div>
+                <span class="field-label">Device ID</span>
+                <div class="mono" style="font-weight: 800; font-size: 1rem; padding: 8px 0;">${esc(d.deviceId)}</div>
+              </div>
+              <div>
+                <label class="field-label" for="dev-mfg-${esc(d.deviceId)}">Manufacturer</label>
+                <input id="dev-mfg-${esc(d.deviceId)}" class="input input-sm" type="text" value="${esc(d.manufacturer)}" data-dev-mfg="${esc(d.deviceId)}">
+              </div>
+              <div>
+                <label class="field-label" for="dev-mod-${esc(d.deviceId)}">Model</label>
+                <input id="dev-mod-${esc(d.deviceId)}" class="input input-sm" type="text" value="${esc(d.model)}" data-dev-mod="${esc(d.deviceId)}">
+              </div>
+              <div class="row-gap">
+                <button class="btn btn-secondary btn-sm" type="button" data-save-device="${esc(d.deviceId)}">Save</button>
+                <button class="btn btn-danger btn-sm" type="button" data-delete-device="${esc(d.deviceId)}" ${state.devices.length <= 1 ? 'disabled' : ''}>Delete</button>
+              </div>
+            </div>
+          </div>
+        `).join('')}
+      </div>
+
+      <form id="form-add-device" style="margin-top: 14px; padding-top: 14px; border-top: 1px solid var(--border);">
+        <div style="font-weight: 700; font-size: 0.88rem; margin-bottom: 8px;">Register Additional Smartphone</div>
+        <div class="controls-grid" style="margin-top: 0;">
+          <div>
+            <label class="field-label" for="new-dev-id">Device ID</label>
+            <input id="new-dev-id" class="input input-sm mono" type="text" required value="${esc(suggestedDeviceId)}">
+          </div>
+          <div>
+            <label class="field-label" for="new-dev-mfg">Manufacturer</label>
+            <input id="new-dev-mfg" class="input input-sm" type="text" required placeholder="Samsung, Google">
+          </div>
+          <div>
+            <label class="field-label" for="new-dev-mod">Model</label>
+            <input id="new-dev-mod" class="input input-sm" type="text" required placeholder="Galaxy S24 Ultra">
+          </div>
+          <div style="display: flex; align-items: end;">
+            <button class="btn btn-primary btn-sm btn-block" type="submit">+ Add Device</button>
+          </div>
+        </div>
+      </form>
+    </div>
+  `;
+
+  container.querySelectorAll('[data-save-device]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const deviceId = btn.dataset.saveDevice;
+      const mfg = container.querySelector(`[data-dev-mfg="${CSS.escape(deviceId)}"]`)?.value.trim();
+      const mod = container.querySelector(`[data-dev-mod="${CSS.escape(deviceId)}"]`)?.value.trim();
+      if (!mfg || !mod) return;
+      await db.saveDevice({ deviceId, manufacturer: mfg, model: mod });
+      await refreshData();
+      showToast(`Saved ${deviceId}.`, 'pass');
+      renderDevicesSubtab(container);
+    });
+  });
+
+  container.querySelectorAll('[data-delete-device]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      if (state.devices.length <= 1) return;
+      await db.deleteDevice(btn.dataset.deleteDevice);
+      await refreshData();
+      renderDevicesSubtab(container);
+    });
+  });
+
+  document.getElementById('form-add-device')?.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const deviceId = document.getElementById('new-dev-id').value.trim();
+    const manufacturer = document.getElementById('new-dev-mfg').value.trim();
+    const model = document.getElementById('new-dev-mod').value.trim();
+    if (!deviceId || !manufacturer || !model) return;
+    await db.saveDevice({ deviceId, manufacturer, model });
+    await refreshData();
+    showToast(`Registered ${deviceId}.`, 'pass');
+    renderDevicesSubtab(container);
+  });
+}
+
+function renderDeliverySubtab(container) {
+  const imgMap = getImagesBySetMap();
+  const conMap = getConsentsBySetMap();
+  const gov = state.meta?.governance || {};
+
+  const selectedSets = state.sets.filter((s) => state.selectedExportSetIds.has(s.setId) && !s.isDraft);
+  const preflight = selectedSets.length > 0
+    ? buildPreflightForSets(selectedSets, imgMap, gov)
+    : { readyForClientDelivery: false, readyForDraft: false, blockers: [], governanceMissing: [], deliverables: [] };
+
+  container.innerHTML = `
+    <div class="card">
+      <div class="section-header">
+        <div>
+          <h2 class="section-title">Client Delivery Governance (Required for Client-Ready Release)</h2>
+          <p class="section-subtitle">Record the agreed Excel template, archive encryption method &amp; transfer channel. Unencrypted ZIPs are never marked client-ready.</p>
+        </div>
+        <span class="badge ${gov.confirmed && gov.encryptionMethod && gov.transferChannel ? 'badge-pass' : 'badge-warn'}">
+          ${gov.confirmed ? 'Governance Confirmed' : 'Pending Governance'}
+        </span>
+      </div>
+
+      <form id="form-governance" class="controls-grid" style="margin-top:0; align-items:end;">
+        <div>
+          <label class="field-label" for="gov-template">Agreed Excel Template</label>
+          <input id="gov-template" class="input input-sm" type="text" value="${esc(gov.excelTemplateName || 'Delivery_Manifest_v1.xlsx (2-Sheet Client Template)')}">
+        </div>
+        <div>
+          <label class="field-label" for="gov-enc">Archive Encryption Method</label>
+          <select id="gov-enc" class="select select-sm">
+            <option value="">-- Select Confirmed Method --</option>
+            ${ENCRYPTION_METHODS.map((m) => `<option value="${esc(m)}" ${gov.encryptionMethod === m ? 'selected' : ''}>${esc(m)}</option>`).join('')}
+          </select>
+        </div>
+        <div>
+          <label class="field-label" for="gov-channel">Agreed Transfer Channel</label>
+          <input id="gov-channel" class="input input-sm" type="text" placeholder="e.g., SFTP / Client S3 / Box" value="${esc(gov.transferChannel || '')}">
+        </div>
+        <div>
+          <label style="display:inline-flex; align-items:center; gap:7px; font-size:0.82rem; font-weight:600; min-height:38px;">
+            <input id="gov-confirmed" type="checkbox" ${gov.confirmed ? 'checked' : ''}>
+            Coordinator Confirmed
+          </label>
+          <button class="btn btn-primary btn-sm btn-block" type="submit">Save Governance</button>
+        </div>
+      </form>
+    </div>
+
+    <div class="card" style="margin-top: 14px;">
+      <div class="section-header">
+        <div>
+          <h2 class="section-title">Delivery Preflight &amp; Batch Export</h2>
+          <p class="section-subtitle">${preflight.deliverables.length} deliverable JPG(s) • ${preflight.blockers.length} blocker(s)</p>
+        </div>
+        <div class="row-gap">
+          <button id="btn-select-ready-sets" class="btn btn-secondary btn-sm" type="button">Select Ready Sets</button>
+          <button id="btn-select-all-sets" class="btn btn-secondary btn-sm" type="button">Select All</button>
+        </div>
+      </div>
+
+      ${state.sets.length === 0 ? '<p style="font-size:0.85rem; color:var(--ink-muted);">Create a Set before exporting.</p>' : `
+        <div class="stack-sm">
+          ${state.sets.map((set) => {
+            const v = validateSet(set, imgMap.get(set.setId) || [], conMap.get(set.setId) || []);
+            const checked = state.selectedExportSetIds.has(set.setId);
+            return `
+              <label style="display:flex; align-items:center; justify-content:space-between; gap:10px; padding:10px 12px; border:1px solid var(--border); border-radius:10px; cursor:pointer;">
+                <span style="display:flex; align-items:center; gap:10px; min-width:0;">
+                  <input type="checkbox" data-export-set="${esc(set.setId)}" ${checked ? 'checked' : ''} ${set.isDraft ? 'disabled' : ''}>
+                  <span class="mono" style="font-weight:700; font-size:0.86rem; word-break:break-all;">${esc(v.folderName)}</span>
+                </span>
+                <span class="badge ${set.isDraft ? 'badge-info' : (v.ready ? 'badge-pass' : 'badge-warn')}">
+                  ${set.isDraft ? 'Draft' : (v.ready ? 'Ready' : 'Blocked')}
+                </span>
+              </label>
+            `;
+          }).join('')}
+        </div>
+
+        ${preflight.blockers.length > 0 ? `
+          <div class="stack-sm" style="margin-top: 12px;">
+            <strong style="font-size:0.84rem; color:var(--danger);">Preflight Blockers (${preflight.blockers.length})</strong>
+            ${preflight.blockers.slice(0, 12).map((b) => `
+              <div class="blocker-item">
+                <div class="row-between">
+                  <div class="blocker-item-title">${esc(b.setId)} • ${esc(b.fileName)} (${esc(b.category)})</div>
+                  <button class="btn btn-secondary btn-sm" type="button" data-fix-blocker="${esc(b.setId)}">Open Set</button>
+                </div>
+                <div class="blocker-item-fix">${esc(b.reason)} — <strong>Fix:</strong> ${esc(b.fixHint)}</div>
+              </div>
+            `).join('')}
+          </div>
+        ` : ''}
+
+        <div class="stack-md" style="margin-top: 14px;">
+          <div style="max-width: 360px;">
+            <label class="field-label" for="input-zip-password">Archive Password (Required for In-App ZipCrypto Client Delivery)</label>
+            <input id="input-zip-password" class="input input-sm" type="password" autocomplete="new-password" placeholder="Required for client-ready ZipCrypto package">
+          </div>
+          <div class="row-gap">
+            <button id="btn-export-client" class="btn btn-primary" type="button">Export Verified Client Delivery (.zip)</button>
+            <button id="btn-export-staging" class="btn btn-warn" type="button">Export Unencrypted Staging (.zip)</button>
+            <button id="btn-export-draft" class="btn btn-secondary" type="button">Export Internal Draft (.zip)</button>
+            <button id="btn-export-xlsx" class="btn btn-secondary" type="button">Export Delivery_Manifest.xlsx Only</button>
+            <button id="btn-export-internal-report" class="btn btn-secondary" type="button">Internal Progress Report (.json)</button>
+          </div>
+        </div>
+      `}
+    </div>
+
+    <div class="card" style="margin-top: 14px;">
+      <div class="section-header">
+        <div>
+          <h2 class="section-title">Frozen Delivery Revisions (${state.deliveryRevisions.length})</h2>
+          <p class="section-subtitle">Verify desktop-encrypted AES-256 archives against staging revisions before marking client-ready</p>
+        </div>
+      </div>
+      ${state.deliveryRevisions.length === 0 ? '<p style="font-size:0.84rem; color:var(--ink-muted); margin:0;">No frozen revisions exported yet.</p>' : `
+        <div class="stack-sm">
+          ${state.deliveryRevisions.map((rev) => `
+            <div class="row-between" style="padding:10px 12px; border:1px solid var(--border); border-radius:10px;">
+              <div>
+                <div class="mono" style="font-weight:700; font-size:0.86rem;">${esc(rev.revisionId)} • ${rev.jpegCount} JPGs • ${rev.consentCount} Consents</div>
+                <div style="font-size:0.75rem; color:var(--ink-muted);">
+                  Mode: ${esc(rev.mode)} • Enc: ${esc(rev.encryptionMethod)} • Newly delivered: ${rev.newlyDeliveredCount} • ${esc(formatShortDate(rev.createdAt))}
+                </div>
+              </div>
+              <div class="row-gap">
+                <span class="badge ${rev.clientReady && rev.verifiedEncrypted ? 'badge-pass' : 'badge-warn'}">
+                  ${rev.clientReady && rev.verifiedEncrypted ? 'Client-Ready (Encrypted)' : 'Not Client-Ready'}
+                </span>
+                ${!rev.verifiedEncrypted && rev.mode === 'staging_unencrypted' ? `
+                  <button class="btn btn-secondary btn-sm" type="button" data-verify-desktop-zip="${esc(rev.revisionId)}">Verify Encrypted ZIP</button>
+                  <input type="file" accept=".zip" class="sr-only" data-verify-desktop-input="${esc(rev.revisionId)}">
+                ` : ''}
+              </div>
+            </div>
+          `).join('')}
+        </div>
+      `}
+    </div>
+
+    <div class="card" style="margin-top: 14px;">
+      <div class="section-header">
+        <div>
+          <h2 class="section-title">Verified Full Batch Backup (Original Bytes + Hashes) &amp; Metadata Backup</h2>
+          <p class="section-subtitle">Full Batch Backup packages original raw JPG/HEIC bytes + SHA-256 manifest and verifies every hash upon restore.</p>
+        </div>
+      </div>
+      <div class="stack-sm">
+        <div class="row-gap">
+          <button id="btn-full-backup-zip" class="btn btn-primary btn-sm" type="button">Download Verified Full Batch Backup (.zip)</button>
+          <button id="btn-restore-full-zip" class="btn btn-secondary btn-sm" type="button">Restore &amp; Verify Full Backup (.zip)</button>
+          <input id="input-restore-full-zip" type="file" accept=".zip" class="sr-only">
+        </div>
+        <div class="row-between" style="padding-top:8px; border-top:1px solid var(--border);">
+          <label style="display:inline-flex; align-items:center; gap:8px; font-size:0.82rem; font-weight:600;">
+            <input id="chk-backup-thumbs" type="checkbox">
+            Include UI preview thumbnails in Metadata-Only JSON backup
+          </label>
+          <div class="row-gap">
+            <button id="btn-download-backup" class="btn btn-secondary btn-sm" type="button">Metadata-Only JSON Backup</button>
+            <button id="btn-restore-backup" class="btn btn-secondary btn-sm" type="button">Restore Metadata JSON</button>
+            <input id="input-restore-backup" type="file" accept=".json,application/json" class="sr-only">
+          </div>
+        </div>
+      </div>
+    </div>
+  `;
+
+  function buildPreflightForSets(setsSubset, iMap, govCfg) {
+    return buildDeliveryPreflightHelper(setsSubset, iMap, govCfg);
+  }
+
+  document.getElementById('form-governance')?.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const nextGov = {
+      excelTemplateName: document.getElementById('gov-template').value.trim(),
+      encryptionMethod: document.getElementById('gov-enc').value,
+      transferChannel: document.getElementById('gov-channel').value.trim(),
+      confirmed: document.getElementById('gov-confirmed').checked
+    };
+    await db.setMetaKey('governance', nextGov);
+    await refreshData();
+    showToast('Delivery governance updated.', 'pass');
+    renderDeliverySubtab(container);
+  });
+
+  container.querySelectorAll('[data-export-set]').forEach((chk) => {
+    chk.addEventListener('change', () => {
+      if (chk.checked) state.selectedExportSetIds.add(chk.dataset.exportSet);
+      else state.selectedExportSetIds.delete(chk.dataset.exportSet);
+      renderDeliverySubtab(container);
+    });
+  });
+
+  container.querySelectorAll('[data-fix-blocker]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      state.activeSetId = btn.dataset.fixBlocker;
+      setActiveTab('sets');
+    });
+  });
+
+  document.getElementById('btn-select-ready-sets')?.addEventListener('click', () => {
+    state.selectedExportSetIds.clear();
+    for (const set of state.sets) {
+      if (set.isDraft) continue;
+      const v = validateSet(set, imgMap.get(set.setId) || [], conMap.get(set.setId) || []);
+      if (v.ready) state.selectedExportSetIds.add(set.setId);
+    }
+    renderDeliverySubtab(container);
+  });
+
+  document.getElementById('btn-select-all-sets')?.addEventListener('click', () => {
+    for (const set of state.sets) {
+      if (!set.isDraft) state.selectedExportSetIds.add(set.setId);
+    }
+    renderDeliverySubtab(container);
+  });
+
+  const runPackageExport = async (mode) => {
+    if (selectedSets.length === 0) {
+      showToast('Select at least one non-draft Set.', 'warn');
+      return;
+    }
+    const password = document.getElementById('input-zip-password')?.value || '';
+    const setIds = new Set(selectedSets.map((s) => s.setId));
+    const targetImgs = state.images.filter((i) => setIds.has(i.setId));
+    const imageIds = targetImgs.map((i) => i.id);
+    const [rawBuffersByImageId, heicOriginalsByImageId] = await Promise.all([
+      db.getRawFilesMap(imageIds),
+      db.getHeicOriginalsMap(imageIds)
+    ]);
+
+    try {
+      const res = buildGovernedDeliveryPackage({
+        sets: selectedSets,
+        imagesBySetId: imgMap,
+        rawBuffersByImageId,
+        heicOriginalsByImageId,
+        consents: state.consents,
+        devices: state.devices,
+        governance: gov,
+        deliveryMode: mode,
+        existingRevisions: state.deliveryRevisions,
+        password
+      });
+      await db.saveDeliveryRevision(res.revisionRecord);
+      // Mark delivered images Pending if not yet Client Adjudicated
+      const deliveredSet = new Set(res.revisionRecord.files.map((f) => f.imageId));
+      const updatedImgs = state.images
+        .filter((i) => deliveredSet.has(i.id) && (!i.clientStatus || i.clientStatus === 'Not Delivered'))
+        .map((i) => ({ ...i, clientStatus: 'Delivered - Pending', clientDecisionRevisionId: res.revisionRecord.revisionId }));
+      if (updatedImgs.length > 0) await db.updateImagesBatch(updatedImgs);
+
+      await refreshData();
+      triggerDownload(res.zipBytes, res.fileName, 'application/zip');
+      showToast(`Exported ${res.fileName} (${res.revisionRecord.jpegCount} raw JPGs).`, 'pass', 4500);
+      renderDeliverySubtab(container);
+    } catch (err) {
+      showToast(err.message, 'danger', 5000);
+    }
+  };
+
+  document.getElementById('btn-export-client')?.addEventListener('click', () => runPackageExport('client_delivery'));
+  document.getElementById('btn-export-staging')?.addEventListener('click', () => runPackageExport('staging_unencrypted'));
+  document.getElementById('btn-export-draft')?.addEventListener('click', () => runPackageExport('internal_draft'));
+
+  document.getElementById('btn-export-xlsx')?.addEventListener('click', () => {
+    if (selectedSets.length === 0) return;
+    const imageRows = buildManifestRows({
+      sets: selectedSets,
+      imagesBySetId: imgMap,
+      devices: state.devices,
+      excludeNonDeliverable: true
+    });
+    const xlsxBytes = buildDeliveryManifestXlsx({ imageRows, devices: state.devices });
+    triggerDownload(xlsxBytes, 'Delivery_Manifest.xlsx', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+    showToast(`Exported Delivery_Manifest.xlsx (${imageRows.length} deliverable rows).`, 'pass');
+  });
+
+  document.getElementById('btn-export-internal-report')?.addEventListener('click', () => {
+    const metrics = computeQuotaMetrics({
+      sets: state.sets,
+      images: state.images,
+      devices: state.devices,
+      allocations: state.allocations,
+      deliveryRevisions: state.deliveryRevisions,
+      campaign: state.meta?.campaign || {},
+      zoomPct: state.meta?.zoomTargetPct || 10,
+      mode: state.meta?.quotaMode || 'batch',
+      approvalBasis: state.meta?.approvalBasis || 'all_eligible'
+    });
+    const json = buildInternalProgressReport({ metrics, campaign: state.meta?.campaign, preflight });
+    triggerDownload(json, `ACES_Internal_Progress_${new Date().toISOString().slice(0, 10)}.json`, 'application/json');
+    showToast('Internal progress report exported.', 'pass');
+  });
+
+  container.querySelectorAll('[data-verify-desktop-zip]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const revId = btn.dataset.verifyDesktopZip;
+      container.querySelector(`[data-verify-desktop-input="${CSS.escape(revId)}"]`)?.click();
+    });
+  });
+
+  container.querySelectorAll('[data-verify-desktop-input]').forEach((inp) => {
+    inp.addEventListener('change', async (e) => {
+      const file = e.target.files?.[0];
+      const revId = inp.dataset.verifyDesktopInput;
+      e.target.value = '';
+      if (!file) return;
+      const rev = state.deliveryRevisions.find((r) => r.revisionId === revId);
+      if (!rev) return;
+      const bytes = new Uint8Array(await file.arrayBuffer());
+      const pw = prompt('Enter archive password if ZipCrypto, or leave blank to verify AES/encrypted directory flags:', '') || '';
+      try {
+        const check = verifyDesktopEncryptedArchive(bytes, rev, pw);
+        if (check.verified) {
+          await db.saveDeliveryRevision({
+            ...rev,
+            clientReady: true,
+            verifiedEncrypted: true,
+            verifiedDesktopFileName: file.name,
+            verifiedAt: new Date().toISOString()
+          });
+          await refreshData();
+          showToast(`Verified encrypted archive ${file.name} (${check.entryCount} entries).`, 'pass');
+          renderDeliverySubtab(container);
+        } else {
+          showToast(`Verification failed: encrypted=${check.allEncrypted}, missing=${check.missingFiles.length}`, 'danger', 5000);
+        }
+      } catch (err) {
+        showToast(err.message, 'danger');
+      }
+    });
+  });
+
+  document.getElementById('btn-full-backup-zip')?.addEventListener('click', async () => {
+    const ids = state.images.map((i) => i.id);
+    const [rawBuffersByImageId, heicOriginalsByImageId] = await Promise.all([
+      db.getRawFilesMap(ids),
+      db.getHeicOriginalsMap(ids)
+    ]);
+    const pkg = buildVerifiedBatchBackupZip({
+      meta: state.meta,
+      campaign: state.meta?.campaign,
+      governance: state.meta?.governance,
+      devices: state.devices,
+      allocations: state.allocations,
+      sets: state.sets,
+      images: state.images,
+      consents: state.consents,
+      deliveryRevisions: state.deliveryRevisions,
+      conflicts: state.conflicts,
+      rawBuffersByImageId,
+      heicOriginalsByImageId
+    });
+    triggerDownload(pkg.zipBytes, pkg.fileName, 'application/zip');
+    showToast(`Exported verified full backup (${pkg.fileCount} binary files checksummed).`, 'pass', 4500);
+  });
+
+  const fullRestoreInp = document.getElementById('input-restore-full-zip');
+  document.getElementById('btn-restore-full-zip')?.addEventListener('click', () => fullRestoreInp?.click());
+  fullRestoreInp?.addEventListener('change', async (e) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    try {
+      const verified = parseAndVerifyBatchBackupZip(new Uint8Array(await file.arrayBuffer()));
+      await db.restoreVerifiedBatchBackup(verified);
+      await refreshData();
+      showToast(`Restored & verified ${verified.verifiedCount} binary hashes (${verified.manifest.sets.length} Sets).`, 'pass', 4500);
+      renderDeliverySubtab(container);
+    } catch (err) {
+      showToast(err.message, 'danger', 5000);
+    }
+  });
+
+  document.getElementById('btn-download-backup')?.addEventListener('click', () => {
+    const includeThumbnails = Boolean(document.getElementById('chk-backup-thumbs')?.checked);
+    const json = buildJsonBackup({
+      meta: state.meta,
+      devices: state.devices,
+      sets: state.sets,
+      images: state.images,
+      consents: state.consents,
+      thumbnailsByImageId: state.thumbnails,
+      includeThumbnails
+    });
+    triggerDownload(json, `BlurOrganizer_MetadataBackup_${new Date().toISOString().slice(0, 10)}.json`, 'application/json');
+    showToast('Downloaded metadata-only JSON backup.', 'pass');
+  });
+
+  const restoreInput = document.getElementById('input-restore-backup');
+  document.getElementById('btn-restore-backup')?.addEventListener('click', () => restoreInput?.click());
+  restoreInput?.addEventListener('change', async (e) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    try {
+      const parsed = parseJsonBackup(await file.text());
+      await db.restoreBackupData(parsed);
+      await refreshData();
+      showToast(`Restored metadata for ${parsed.sets.length} Set(s).`, 'pass');
+      renderDeliverySubtab(container);
+    } catch (err) {
+      showToast(err.message, 'danger');
+    }
+  });
+}
+
+function buildDeliveryPreflightHelper(setsSubset, imgMap, gov) {
+  return runPreflightWrapper(setsSubset, imgMap, gov);
+}
+
+import { runDeliveryPreflight as runPreflightFn } from './naming.js';
+function runPreflightWrapper(setsSubset, imgMap, gov) {
+  return runPreflightFn({
+    sets: setsSubset,
+    imagesBySetId: imgMap,
+    consents: state.consents,
+    devices: state.devices,
+    governance: gov
+  });
+}
+
+function renderSupabaseSubtab(container) {
+  const cfg = state.meta?.supabaseConfig || { url: '', anonKey: '', workspaceId: 'default' };
+  const testRes = state.supabaseTestResult;
+
+  container.innerHTML = `
+    <div class="card">
+      <div class="section-header">
+        <div>
+          <h2 class="section-title">Supabase Cloud Sync &amp; Team Database</h2>
+          <p class="section-subtitle">Zero-dependency REST/Storage sync. Offline IndexedDB stays primary; sync when online.</p>
+        </div>
+        ${testRes ? `<span class="badge ${testRes.ok ? 'badge-pass' : 'badge-warn'}">${esc(testRes.status)}</span>` : ''}
+      </div>
+
+      ${testRes ? `
+        <div style="margin-bottom: 12px; padding: 10px 12px; border-radius: 10px; background: ${testRes.ok ? 'var(--pass-soft)' : 'var(--warn-soft)'}; color: ${testRes.ok ? 'var(--pass)' : '#92400E'}; font-size: 0.82rem;">
+          ${esc(testRes.detail)}
+        </div>
+      ` : ''}
+
+      <form id="form-supabase-cfg" class="stack-md">
+        <div class="controls-grid" style="margin-top:0;">
+          <div>
+            <label class="field-label" for="supa-url">Supabase Project URL</label>
+            <input id="supa-url" class="input input-sm mono" type="url" placeholder="https://xxxx.supabase.co" value="${esc(cfg.url || '')}">
+          </div>
+          <div>
+            <label class="field-label" for="supa-key">Supabase Anon Key</label>
+            <input id="supa-key" class="input input-sm mono" type="password" placeholder="eyJ..." value="${esc(cfg.anonKey || '')}">
+          </div>
+          <div>
+            <label class="field-label" for="supa-ws">Team Workspace ID</label>
+            <input id="supa-ws" class="input input-sm mono" type="text" value="${esc(cfg.workspaceId || 'default')}">
+          </div>
+        </div>
+
+        <div class="row-gap">
+          <button class="btn btn-secondary btn-sm" type="submit">Save Credentials Locally</button>
+          <button id="btn-supa-test" class="btn btn-secondary btn-sm" type="button">Test Supabase Connection</button>
+          <button id="btn-supa-push" class="btn btn-primary btn-sm" type="button">Push Workspace Metadata</button>
+          <button id="btn-supa-push-raw" class="btn btn-primary btn-sm" type="button">Push + Upload Raw Originals</button>
+          <button id="btn-supa-pull" class="btn btn-secondary btn-sm" type="button">Pull Coordinator State</button>
+        </div>
+      </form>
+
+      <div style="margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--border); font-size: 0.8rem; color: var(--ink-secondary);">
+        <strong>First-Time Setup:</strong> Run <span class="mono">supabase/schema.sql</span> in your Supabase SQL Editor, then set <span class="mono">SUPABASE_URL</span> &amp; <span class="mono">SUPABASE_ANON_KEY</span> in Vercel Environment Variables (or enter them above).
+      </div>
+    </div>
+  `;
+
+  const saveCfg = async () => {
+    const nextCfg = {
+      url: document.getElementById('supa-url').value.trim(),
+      anonKey: document.getElementById('supa-key').value.trim(),
+      workspaceId: document.getElementById('supa-ws').value.trim() || 'default'
+    };
+    await db.setMetaKey('supabaseConfig', nextCfg);
+    await refreshData();
+    return nextCfg;
+  };
+
+  document.getElementById('form-supabase-cfg')?.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    await saveCfg();
+    showToast('Supabase config saved locally.', 'pass');
+  });
+
+  document.getElementById('btn-supa-test')?.addEventListener('click', async () => {
+    const c = await saveCfg();
+    state.supabaseTestResult = await testSupabaseConnection(c);
+    renderSupabaseSubtab(container);
+  });
+
+  const doPush = async (uploadOriginals) => {
+    const c = await saveCfg();
+    try {
+      const rawMap = uploadOriginals
+        ? await db.getRawFilesMap(state.images.map((i) => i.id))
+        : new Map();
+      const res = await pushWorkspaceToSupabase({
+        ...c,
+        campaign: state.meta?.campaign,
+        governance: state.meta?.governance,
+        meta: state.meta,
+        devices: state.devices,
+        allocations: state.allocations,
+        sets: state.sets,
+        images: state.images,
+        consents: state.consents,
+        deliveryRevisions: state.deliveryRevisions,
+        conflicts: state.conflicts,
+        rawBuffersByImageId: rawMap,
+        uploadOriginals
+      });
+      showToast(`Synced ${res.pushedSets} Sets & ${res.pushedImages} images to Supabase (${res.storageUploaded} binaries uploaded).`, 'pass', 4500);
+    } catch (err) {
+      showToast(err.message, 'danger', 5000);
+    }
+  };
+
+  document.getElementById('btn-supa-push')?.addEventListener('click', () => doPush(false));
+  document.getElementById('btn-supa-push-raw')?.addEventListener('click', () => doPush(true));
+
+  document.getElementById('btn-supa-pull')?.addEventListener('click', async () => {
+    const c = await saveCfg();
+    try {
+      const pulled = await pullWorkspaceFromSupabase(c);
+      await db.applySupabasePull(pulled);
+      await refreshData();
+      showToast(`Pulled ${pulled.sets.length} Sets & ${pulled.allocations.length} ranges from Supabase.`, 'pass');
+      renderSupabaseSubtab(container);
+    } catch (err) {
+      showToast(err.message, 'danger', 5000);
+    }
+  });
+}
+
+/* ============================================================================
+ * MODALS: PHOTO GUIDE, OFFLINE DIAGNOSTICS, EDIT SET, CONSENT, SETTINGS
+ * ========================================================================== */
+function openShootingGuideModal(opts = {}) {
+  let activeType = opts.selectedImageType || 'Sharp';
+  const renderGuide = () => {
+    openModal(buildShootingGuideHtml({
+      bucketCode: opts.bucketCode || state.newSetDraft.collectionBucket,
+      lightingCode: opts.lightingCode || state.newSetDraft.lightingCategory,
+      selectedImageType: activeType,
+      setFolderName: opts.setFolderName || ''
+    }));
+    document.getElementById('btn-close-modal')?.addEventListener('click', closeModal);
+    modalPanel.querySelectorAll('[data-guide-type]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        activeType = btn.dataset.guideType;
+        renderGuide();
+      });
+    });
+  };
+  renderGuide();
+}
+
+async function openOfflineDiagnosticsModal() {
+  await refreshOfflineStatus();
+  const cap = state.offlineStatus;
+  const est = await db.getStorageEstimate();
+
+  openModal(`
+    <div class="section-header">
+      <div>
+        <h2 class="section-title">Offline &amp; Origin Diagnostics</h2>
+        <p class="section-subtitle mono">${esc(cap.origin)}</p>
+      </div>
+      <button id="btn-close-modal" class="btn btn-ghost btn-sm" type="button">Close</button>
+    </div>
+
+    <div class="stack-md">
+      <div style="padding:12px; border-radius:11px; background:${cap.verifiedOffline ? 'var(--pass-soft)' : 'var(--warn-soft)'}; color:${cap.verifiedOffline ? 'var(--pass)' : '#92400E'};">
+        <strong>Status: ${esc(cap.statusLabel)}</strong>
+        <p style="margin:6px 0 0; font-size:0.82rem;">${esc(cap.guidance)}</p>
+      </div>
+
+      <div class="checklist">
+        <div class="check-item ${cap.isSecureContext ? 'is-pass' : 'is-fail'}">
+          <span class="check-dot">${cap.isSecureContext ? '✓' : '!'}</span>
+          <div><div class="check-label">Secure Context (HTTPS / localhost)</div><div class="check-detail">${cap.isSecureContext ? 'Yes' : 'No (LAN HTTP)'}</div></div>
+        </div>
+        <div class="check-item ${cap.swActive ? 'is-pass' : 'is-fail'}">
+          <span class="check-dot">${cap.swActive ? '✓' : '!'}</span>
+          <div><div class="check-label">Service Worker Active</div><div class="check-detail">${cap.swActive ? 'Active & controlling page' : 'Inactive / blocked'}</div></div>
+        </div>
+        <div class="check-item ${cap.cachedShellCount >= cap.requiredShellCount ? 'is-pass' : 'is-fail'}">
+          <span class="check-dot">${cap.cachedShellCount >= cap.requiredShellCount ? '✓' : '!'}</span>
+          <div><div class="check-label">Verified App Shell Cache</div><div class="check-detail">${cap.cachedShellCount} / ${cap.requiredShellCount} core shell assets cached</div></div>
+        </div>
+        <div class="check-item ${cap.idbSupported ? 'is-pass' : 'is-fail'}">
+          <span class="check-dot">${cap.idbSupported ? '✓' : '!'}</span>
+          <div>
+            <div class="check-label">IndexedDB Storage</div>
+            <div class="check-detail">${est?.usage !== undefined ? `${formatBytes(est.usage)} of ${formatBytes(est.quota || 0)}` : 'Supported'}</div>
+          </div>
+        </div>
+      </div>
+
+      <div style="padding:11px 12px; border-radius:10px; border:1px solid var(--border); background:var(--surface-subtle); font-size:0.81rem;">
+        <strong>Origin Isolation Warning:</strong> Browser IndexedDB data stored on <span class="mono">http://&lt;LAN-IP&gt;:8080</span> is isolated from <span class="mono">https://photo.acesintelligence.xyz</span>. Always download a <strong>Verified Full Batch Backup (.zip)</strong> or push to Supabase before switching origins!
+      </div>
+    </div>
+  `);
+  document.getElementById('btn-close-modal')?.addEventListener('click', closeModal);
+}
+
+function openEditSetModal(set) {
+  openModal(`
+    <div class="section-header">
+      <h2 class="section-title">Edit Set ${esc(set.setId)}</h2>
+      <button id="btn-close-modal" class="btn btn-ghost btn-sm" type="button">Close</button>
+    </div>
+    <form id="form-edit-set" class="stack-md">
+      <div>
+        <label class="field-label" for="edit-set-bucket">Monthly Collection Bucket</label>
+        <select id="edit-set-bucket" class="select">
+          ${COLLECTION_BUCKETS.map((b) => `<option value="${b.code}" ${set.collectionBucket === b.code ? 'selected' : ''}>${esc(b.label)}</option>`).join('')}
+        </select>
+      </div>
+      <div>
+        <label class="field-label" for="edit-set-subject">Client Subject Folder Code (Never Architecture)</label>
+        <select id="edit-set-subject" class="select">
+          <option value="">-- Hold / Unresolved Client Subject --</option>
+          ${SUBJECT_CATEGORIES.map((s) => `<option value="${s.code}" ${set.subjectCategory === s.code ? 'selected' : ''}>${s.code} — ${esc(s.desc)}</option>`).join('')}
+        </select>
+      </div>
+      <div>
+        <label class="field-label" for="edit-set-lighting">Folder Lighting Category</label>
+        <select id="edit-set-lighting" class="select">
+          ${LIGHTING_CATEGORIES.map((l) => `<option value="${l.code}" ${set.lightingCategory === l.code ? 'selected' : ''}>${l.code} — ${esc(l.desc)}</option>`).join('')}
+        </select>
+      </div>
+      <div>
+        <label class="field-label" for="edit-set-device">Folder Device ID</label>
+        <select id="edit-set-device" class="select">
+          ${state.devices.map((d) => `<option value="${esc(d.deviceId)}" ${set.deviceId === d.deviceId ? 'selected' : ''}>${esc(d.deviceId)} — ${esc(d.manufacturer)} ${esc(d.model)}</option>`).join('')}
+        </select>
+      </div>
+      <div>
+        <label class="field-label" for="edit-set-notes">Notes</label>
+        <input id="edit-set-notes" class="input" type="text" value="${esc(set.notes || '')}">
+      </div>
+      <div class="row-gap" style="justify-content: flex-end;">
+        <button id="btn-cancel-edit-set" class="btn btn-secondary" type="button">Cancel</button>
+        <button class="btn btn-primary" type="submit">Save Set</button>
+      </div>
+    </form>
+  `);
+
+  document.getElementById('btn-close-modal')?.addEventListener('click', closeModal);
+  document.getElementById('btn-cancel-edit-set')?.addEventListener('click', closeModal);
+  document.getElementById('form-edit-set')?.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const updated = {
+      ...set,
+      collectionBucket: document.getElementById('edit-set-bucket').value,
+      subjectCategory: document.getElementById('edit-set-subject').value,
+      lightingCategory: document.getElementById('edit-set-lighting').value,
+      deviceId: document.getElementById('edit-set-device').value,
+      notes: document.getElementById('edit-set-notes').value.trim(),
+      needsLegacyReview: false
+    };
+    await db.updateSet(updated);
+    await refreshData();
+    closeModal();
+    showToast(`Updated ${computeSetFolderName(updated)}.`, 'pass');
+    renderSetWorkspace(set.setId);
+  });
+}
+
+function openConsentModal(set) {
+  const folderName = computeSetFolderName(set);
+  const existingConsents = state.consents.filter(
+    (c) => c.setId === set.setId || (Array.isArray(c.setIds) && c.setIds.includes(set.setId))
+  );
+  const suggestedPid = set.subjectCategory === 'Animal'
+    ? `PET-${String(state.consents.length + 1).padStart(3, '0')}`
+    : `P-${String(state.consents.length + 1).padStart(3, '0')}`;
+
+  openModal(`
+    <div class="section-header">
+      <div>
+        <h2 class="section-title">Anonymous Consent Capture — ${esc(set.setId)}</h2>
+        <p class="section-subtitle">Keep full names &amp; signatures strictly inside Consent/ PNGs — never in filenames, dashboards, or Images sheet.</p>
+      </div>
+      <button id="btn-close-modal" class="btn btn-ghost btn-sm" type="button">Close</button>
+    </div>
+
+    ${existingConsents.length > 0 ? `
+      <div class="stack-sm" style="margin-bottom: 14px;">
+        <div class="field-label">Linked Consent Records (${existingConsents.length})</div>
+        ${existingConsents.map((c) => `
+          <div class="row-between" style="padding: 9px 12px; border: 1px solid #BBF7D0; background: #F6FEF9; border-radius: 10px;">
+            <div>
+              <div style="font-weight: 700; font-size: 0.85rem;"><span class="mono">${esc(c.participantId || 'Participant')}</span> • ${esc(c.consentCategory || 'Person')} (${esc(c.signerRole)})</div>
+              <div style="font-size: 0.74rem; color: var(--ink-muted);">Scope: ${esc(c.scopeType || 'Single Set')} • Signed ${esc(formatShortDate(c.signedAt))}</div>
+            </div>
+            <div class="row-gap">
+              <button class="btn btn-secondary btn-sm" type="button" data-download-consent="${esc(c.id)}">Download PNG</button>
+              <button class="btn btn-danger btn-sm" type="button" data-delete-consent="${esc(c.id)}">Remove</button>
+            </div>
+          </div>
+        `).join('')}
+      </div>
+    ` : ''}
+
+    <form id="form-consent" class="stack-md">
+      <div class="controls-grid" style="margin-top: 0;">
+        <div>
+          <label class="field-label" for="consent-pid">Minimal Anonymous ID (e.g., P-001 / PET-001)</label>
+          <input id="consent-pid" class="input input-sm mono" type="text" required value="${esc(suggestedPid)}">
+        </div>
+        <div>
+          <label class="field-label" for="consent-cat">Consent Category</label>
+          <select id="consent-cat" class="select select-sm">
+            <option value="Person" ${set.subjectCategory !== 'Animal' ? 'selected' : ''}>Person (Likeness)</option>
+            <option value="Pet" ${set.subjectCategory === 'Animal' ? 'selected' : ''}>Pet (Owner Permission)</option>
+          </select>
+        </div>
+        <div>
+          <label class="field-label" for="consent-role">Capacity / Role</label>
+          <select id="consent-role" class="select select-sm">
+            <option value="Subject (Self)">Subject (Self)</option>
+            <option value="Pet Owner" ${set.subjectCategory === 'Animal' ? 'selected' : ''}>Pet Owner</option>
+            <option value="Parent / Legal Guardian">Parent / Legal Guardian</option>
+          </select>
+        </div>
+        <div>
+          <label class="field-label" for="consent-scope">Coverage Scope</label>
+          <select id="consent-scope" class="select select-sm">
+            <option value="Single Set">This Set (${esc(set.setId)})</option>
+            <option value="Multi-Image Batch">Multi-Image / Multiple Sets</option>
+          </select>
+        </div>
+      </div>
+
+      <div class="stack-sm">
+        <span class="field-label">Required Acknowledgments</span>
+        ${CONSENT_CLAUSES.map((clause) => `
+          <label style="display:flex; align-items:flex-start; gap:9px; padding:9px 11px; border:1px solid var(--border); border-radius:10px; background:var(--surface-subtle); cursor:pointer;">
+            <input type="checkbox" class="consent-clause-chk" value="${clause.id}" checked style="margin-top: 3px; width: 18px; height: 18px; flex-shrink:0;">
+            <span>
+              <strong style="display:block; font-size:0.82rem;">${esc(clause.label)}</strong>
+              <span style="font-size:0.76rem; color:var(--ink-secondary);">${esc(clause.text)}</span>
+            </span>
+          </label>
+        `).join('')}
+      </div>
+
+      <div>
+        <div class="row-between" style="margin-bottom: 6px;">
+          <span class="field-label" style="margin:0;">Touch / Mouse Signature (Isolated to Consent/ PNG Only)</span>
+          <button id="btn-clear-sig" class="btn btn-ghost btn-sm" type="button">Clear Signature</button>
+        </div>
+        <div class="sig-wrap">
+          <canvas id="consent-sig-canvas" class="sig-canvas"></canvas>
+        </div>
+      </div>
+
+      <div class="row-gap" style="justify-content: flex-end;">
+        <button id="btn-cancel-consent" class="btn btn-secondary" type="button">Cancel</button>
+        <button class="btn btn-pass" type="submit">Save Signed Consent Record</button>
+      </div>
+    </form>
+  `);
+
+  const canvasEl = document.getElementById('consent-sig-canvas');
+  state.activeSigPad = new SignaturePadController(canvasEl);
+
+  document.getElementById('btn-close-modal')?.addEventListener('click', closeModal);
+  document.getElementById('btn-cancel-consent')?.addEventListener('click', closeModal);
+  document.getElementById('btn-clear-sig')?.addEventListener('click', () => state.activeSigPad?.clear());
+
+  modalPanel.querySelectorAll('[data-download-consent]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const rec = state.consents.find((c) => c.id === btn.dataset.downloadConsent);
+      if (rec?.pngBuffer) triggerDownload(rec.pngBuffer, `${set.setId}_Consent.png`, 'image/png');
+    });
+  });
+
+  modalPanel.querySelectorAll('[data-delete-consent]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      await db.deleteConsent(btn.dataset.deleteConsent);
+      await refreshData();
+      closeModal();
+      openConsentModal(set);
+      renderSetWorkspace(set.setId);
+    });
+  });
+
+  document.getElementById('form-consent')?.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const clauseChecks = Array.from(modalPanel.querySelectorAll('.consent-clause-chk'));
+    if (!clauseChecks.every((c) => c.checked)) {
+      showToast('All consent acknowledgments must be checked.', 'danger');
+      return;
+    }
+    if (!state.activeSigPad || state.activeSigPad.isEmpty()) {
+      showToast('Please sign before saving.', 'danger');
+      return;
+    }
+
+    const clauses = Object.fromEntries(clauseChecks.map((c) => [c.value, c.checked]));
+    const participantId = document.getElementById('consent-pid').value.trim() || suggestedPid;
+    const consentCategory = document.getElementById('consent-cat').value;
+    const signerRole = document.getElementById('consent-role').value;
+    const scopeType = document.getElementById('consent-scope').value;
+    const signedAt = new Date().toISOString();
+
+    const pngBuffer = await renderConsentRecordPng({
+      setId: set.setId,
+      setIds: [set.setId],
+      folderName,
+      participantId,
+      consentCategory,
+      scopeType,
+      coveredSubjectsCount: 1,
+      signerRole,
+      subjectCategory: set.subjectCategory || 'Unspecified',
+      clauses,
+      signedAtIso: signedAt,
+      signatureCanvas: canvasEl
+    });
+
+    await db.saveConsent({
+      id: generateUid('con'),
+      setId: set.setId,
+      setIds: [set.setId],
+      imageIds: [],
+      folderName,
+      participantId,
+      consentCategory,
+      scopeType,
+      coveredSubjectsCount: 1,
+      signerRole,
+      subjectCategory: set.subjectCategory,
+      clauses,
+      signedAt,
+      pngBuffer
+    });
+
+    await refreshData();
+    closeModal();
+    showToast(`Anonymous consent ${participantId} saved for ${set.setId}.`, 'pass');
+    renderSetWorkspace(set.setId);
+  });
+}
+
+async function openSettingsModal() {
+  const est = await db.getStorageEstimate();
+  const usedSetIds = state.meta?.usedSetIds || [];
+  const retiredSetIds = state.meta?.retiredSetIds || [];
+  const nextNum = Number(state.meta?.nextSetNumber) || 1;
+  const nextAlloc = allocateNextSetId(nextNum, [...usedSetIds, ...retiredSetIds]);
+
+  openModal(`
+    <div class="section-header">
+      <h2 class="section-title">Settings, Reviewer ID &amp; iOS Pre-Flight</h2>
+      <button id="btn-close-modal" class="btn btn-ghost btn-sm" type="button">Close</button>
+    </div>
+
+    <div class="stack-md">
+      <div style="padding: 12px; border-radius: 11px; background: var(--accent-soft); border: 1px solid #BFDBFE;">
+        <div style="font-weight: 700; font-size: 0.88rem; color: #1E3A8A;">iOS Camera &amp; Import Pre-Flight Reminder</div>
+        <p style="margin: 6px 0 10px; font-size: 0.8rem; color: #1E40AF;">
+          1. iPhone Settings → Camera → Formats → <strong>Most Compatible</strong> (native .JPG).<br>
+          2. In iOS Photo Library picker, tap <strong>Options → Format: Current / All Photos Data</strong> (or import via <strong>Files</strong>).
+        </p>
+        <button id="btn-reshow-banner" class="btn btn-secondary btn-sm" type="button">Show Pre-Flight Banner on Main Screen</button>
+      </div>
+
+      <form id="form-identity-cfg" class="controls-grid" style="margin-top:0; padding:12px; border:1px solid var(--border); border-radius:11px; align-items:end;">
+        <div>
+          <label class="field-label" for="inp-collector-id">Active Collector ID</label>
+          <input id="inp-collector-id" class="input input-sm mono" type="text" value="${esc(state.meta?.activeCollectorId || 'Collector-1')}">
+        </div>
+        <div>
+          <label class="field-label" for="inp-reviewer-id">Active QA Reviewer ID</label>
+          <input id="inp-reviewer-id" class="input input-sm mono" type="text" value="${esc(state.meta?.activeReviewerId || 'Reviewer-1')}">
+        </div>
+        <div>
+          <button class="btn btn-secondary btn-sm btn-block" type="submit">Save IDs</button>
+        </div>
+      </form>
+
+      <form id="form-set-counter" class="stack-sm" style="padding: 12px; border: 1px solid var(--border); border-radius: 11px;">
+        <label class="field-label" for="input-next-set-num">Next Global Set Counter Number (4-digit zero-padded)</label>
+        <div class="row-gap">
+          <input id="input-next-set-num" class="input input-sm mono" type="number" min="1" max="99999" value="${nextNum}" style="max-width: 150px;">
+          <span class="mono" style="font-size: 0.85rem;">Next available ID: <strong>${esc(nextAlloc.setId)}</strong></span>
+        </div>
+        <p style="margin: 4px 0 0; font-size: 0.76rem; color: var(--ink-muted);">
+          ${usedSetIds.length} used &amp; ${retiredSetIds.length} retired Set IDs are permanently locked against reuse.
+        </p>
+        <div>
+          <button class="btn btn-primary btn-sm" type="submit">Update Counter</button>
+        </div>
+      </form>
+
+      <div style="padding: 12px; border: 1px solid var(--border); border-radius: 11px; font-size: 0.82rem;">
+        <strong>Local IndexedDB Storage:</strong>
+        ${est && est.usage !== undefined
+          ? `${formatBytes(est.usage)} used${est.quota ? ` of ${formatBytes(est.quota)} available` : ''}`
+          : `${state.images.length} stored photo(s) locally`}
+      </div>
+    </div>
+  `);
+
+  document.getElementById('btn-close-modal')?.addEventListener('click', closeModal);
+
+  document.getElementById('btn-reshow-banner')?.addEventListener('click', async () => {
+    await db.setMetaKey('preflightDismissed', false);
+    await refreshData();
+    updatePreflightBanner();
+    closeModal();
+    showToast('iOS Pre-Flight banner restored.', 'info');
+  });
+
+  document.getElementById('form-identity-cfg')?.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    await db.setMetaKey('activeCollectorId', document.getElementById('inp-collector-id').value.trim() || 'Collector-1');
+    await db.setMetaKey('activeReviewerId', document.getElementById('inp-reviewer-id').value.trim() || 'Reviewer-1');
+    await refreshData();
+    showToast('Collector & Reviewer IDs saved.', 'pass');
+  });
+
+  document.getElementById('form-set-counter')?.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const rawNum = Math.max(1, Math.floor(Number(document.getElementById('input-next-set-num').value) || 1));
+    const checkAlloc = allocateNextSetId(rawNum, [...usedSetIds, ...retiredSetIds]);
+    await db.setMetaKey('nextSetNumber', checkAlloc.assignedNumber);
+    await refreshData();
+    closeModal();
+    showToast(`Next Set ID will be ${checkAlloc.setId}.`, 'pass');
+    render();
+  });
+}
+
+/* ============================================================================
+ * APP BOOTSTRAP
+ * ========================================================================== */
+async function init() {
+  if ('serviceWorker' in navigator && window.isSecureContext) {
+    navigator.serviceWorker.register('./sw.js').then(() => {
+      setTimeout(refreshOfflineStatus, 800);
+    }).catch(() => {});
+  }
+
+  document.querySelectorAll('.nav-item').forEach((btn) => {
+    btn.addEventListener('click', () => setActiveTab(btn.dataset.tab));
+  });
+
+  document.getElementById('btn-dismiss-preflight')?.addEventListener('click', async () => {
+    await db.setMetaKey('preflightDismissed', true);
+    await refreshData();
+    updatePreflightBanner();
+  });
+
+  document.getElementById('btn-open-guide')?.addEventListener('click', () => openShootingGuideModal());
+  document.getElementById('btn-open-settings')?.addEventListener('click', openSettingsModal);
+  offlineBtn?.addEventListener('click', openOfflineDiagnosticsModal);
+
+  modalBackdrop?.addEventListener('click', (e) => {
+    if (e.target === modalBackdrop) closeModal();
+  });
+
+  window.addEventListener('online', refreshOfflineStatus);
+  window.addEventListener('offline', refreshOfflineStatus);
+
+  await refreshData();
+
+  // Auto-load public Supabase config from Vercel /api/config if local config is blank
+  const curSupa = state.meta?.supabaseConfig || {};
+  if (!curSupa.url || !curSupa.anonKey) {
+    const pub = await fetchPublicVercelConfig();
+    if (pub) {
+      await db.setMetaKey('supabaseConfig', { ...curSupa, url: pub.url, anonKey: pub.anonKey });
+      await refreshData();
+    }
+  }
+
+  await refreshOfflineStatus();
+  render();
+}
+
+init().catch((err) => {
+  console.error(err);
+  viewRoot.innerHTML = `<div class="card"><h2 class="section-title">Initialization Error</h2><p>${esc(err.message)}</p></div>`;
+});

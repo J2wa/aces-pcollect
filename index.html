@@ -1,0 +1,96 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+  <title>ACES Blur Dataset Companion — Collection &amp; QA Organizer</title>
+  <meta name="description" content="Zero-dependency, offline-capable iOS-first companion organizer and coordinator console for ACES Smartphone Blur Image Data Collection.">
+  <meta name="theme-color" content="#0071E3">
+
+  <!-- iOS Home Screen Web App Meta Tags -->
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="default">
+  <meta name="apple-mobile-web-app-title" content="ACES Blur">
+  <link rel="apple-touch-icon" href="./assets/apple-touch-icon.png">
+  <link rel="icon" type="image/svg+xml" href="./assets/icon.svg">
+  <link rel="manifest" href="./manifest.webmanifest">
+
+  <link rel="stylesheet" href="./css/styles.css">
+</head>
+<body>
+  <header class="app-header">
+    <div class="app-header-inner">
+      <div class="brand">
+        <img class="brand-icon" src="./assets/icon.svg" alt="ACES Blur Organizer">
+        <div>
+          <h1 class="brand-title">ACES Blur Organizer</h1>
+          <p class="brand-sub">Zero-Touch EXIF • 28k Monthly Collection</p>
+        </div>
+      </div>
+      <div class="header-actions">
+        <button id="btn-offline-status" class="status-pill-btn badge-warn" type="button" title="Inspect offline & origin capabilities">
+          Checking...
+        </button>
+        <button id="btn-open-guide" class="btn btn-secondary btn-sm" type="button">Photo Guide</button>
+        <button id="btn-open-settings" class="btn btn-secondary btn-sm" type="button">Settings</button>
+      </div>
+    </div>
+  </header>
+
+  <main class="app-container">
+    <section id="preflight-banner" class="preflight-banner" hidden aria-label="iOS Camera & Photo Import Pre-Flight Reminder">
+      <div>
+        <h2 class="preflight-title">iOS Pre-Flight: Preserve Native JPG &amp; Original EXIF</h2>
+        <p class="preflight-body">
+          1) Shoot only with your phone's <strong>native Camera app</strong>. On iPhone, enable
+          <strong>Settings → Camera → Formats → Most Compatible</strong> (native <span class="mono">.JPG</span>).<br>
+          2) When picking from <strong>iOS Photo Library</strong>, tap <strong>Options → Format: Current / All Photos Data</strong>
+          (or import via <strong>Files</strong>) so iOS never strips EXIF or recompresses.
+        </p>
+      </div>
+      <button id="btn-dismiss-preflight" class="btn btn-secondary btn-sm" type="button">Dismiss</button>
+    </section>
+
+    <div id="view-root"></div>
+  </main>
+
+  <nav class="bottom-nav" aria-label="Primary Navigation">
+    <div class="bottom-nav-inner">
+      <button class="nav-item active" type="button" data-tab="sets">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M3 7a2 2 0 0 1 2-2h5l2 2h7a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/>
+        </svg>
+        <span>Sets</span>
+      </button>
+      <button class="nav-item" type="button" data-tab="new-set">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <circle cx="12" cy="12" r="9"/>
+          <path d="M12 8v8M8 12h8"/>
+        </svg>
+        <span>New Set</span>
+      </button>
+      <button class="nav-item" type="button" data-tab="quotas">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M4 20V10M10 20V4M16 20v-7M22 20H2"/>
+        </svg>
+        <span>Quotas</span>
+      </button>
+      <button class="nav-item" type="button" data-tab="devices-export">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <rect x="6" y="2" width="12" height="20" rx="2"/>
+          <path d="M12 18h.01"/>
+        </svg>
+        <span>Devices &amp; Export</span>
+      </button>
+    </div>
+  </nav>
+
+  <div id="modal-backdrop" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+    <div id="modal-panel" class="modal-panel"></div>
+  </div>
+
+  <div id="toast-container" class="toast-container" aria-live="polite"></div>
+
+  <script type="module" src="./js/app.js"></script>
+</body>
+</html>

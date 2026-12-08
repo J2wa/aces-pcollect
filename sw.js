@@ -1,4 +1,4 @@
-const CACHE_NAME = 'blur-organizer-v4';
+const CACHE_NAME = 'blur-organizer-v5';
 const CORE_ASSETS = [
   './',
   './index.html',

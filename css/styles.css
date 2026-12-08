@@ -967,8 +967,9 @@ body {
   gap: 3px;
   color: var(--ink-muted);
   font-family: inherit;
-  font-size: 0.68rem;
+  font-size: 0.61rem;
   font-weight: 600;
+  letter-spacing: -0.015em;
   cursor: pointer;
 }
 

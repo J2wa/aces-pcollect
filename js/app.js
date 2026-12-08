@@ -801,13 +801,16 @@ function renderDashboardView() {
 
       <div class="stack-sm">
         ${topShortfalls.map((b) => {
-          const pct = b.target > 0 ? Math.min(100, Number(((b.count / b.target) * 100).toFixed(1))) : 0;
+          const target = Number(b.targetImages) || 0;
+          const count = Number(b.count) || 0;
+          const remaining = Number(b.remaining) || 0;
+          const pct = target > 0 ? Math.min(100, Number(((count / target) * 100).toFixed(1))) : 0;
           return `
             <div style="padding:10px 12px; border:1px solid var(--border); border-radius:10px; background:var(--surface-subtle);">
               <div class="row-between" style="margin-bottom:5px;">
                 <div>
                   <strong style="font-size:0.86rem;">${esc(b.label)}</strong>
-                  <div style="font-size:0.76rem; color:var(--ink-secondary);">${b.count.toLocaleString()} / ${b.target.toLocaleString()} (${b.remaining.toLocaleString()} left)</div>
+                  <div style="font-size:0.76rem; color:var(--ink-secondary);">${count.toLocaleString()} / ${target.toLocaleString()} (${remaining.toLocaleString()} left)</div>
                 </div>
                 <button class="btn btn-secondary btn-sm" type="button" data-dash-start-bucket="${esc(b.code)}">Start Session</button>
               </div>

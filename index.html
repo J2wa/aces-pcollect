@@ -4,7 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
   <title>ACES Blur Collector — ACES Intelligence</title>
-  <meta name="description" content="ACES Intelligence zero-dependency, offline-capable iOS-first companion organizer and QA console for Smartphone Blur Image Data Collection.">
+  <meta name="description" content="ACES Intelligence zero-dependency iOS-first companion organizer and QA console for Smartphone Blur Image Data Collection.">
   <meta name="theme-color" content="#0A3594">
 
   <!-- iOS Home Screen Web App Meta Tags -->
@@ -32,9 +32,6 @@
         </div>
       </div>
       <div id="header-actions" class="header-actions">
-        <button id="btn-offline-status" class="status-pill-btn badge-warn" type="button" title="Inspect offline & origin capabilities">
-          Checking...
-        </button>
         <button id="btn-header-session" class="btn btn-primary btn-sm" type="button" hidden>Session</button>
         <button id="btn-open-guide" class="btn btn-secondary btn-sm hide-xs" type="button">Guide</button>
         <button id="btn-admin-preview-toggle" class="btn btn-secondary btn-sm" type="button" hidden>Collector View</button>
@@ -53,6 +50,7 @@
   <div id="ai-loading-host" class="loading-host" hidden aria-live="polite"></div>
 
   <main class="app-container">
+    <section id="storage-quota-banner" class="storage-quota-banner" hidden role="alert" aria-live="polite"></section>
     <section id="preflight-banner" class="preflight-banner" hidden aria-label="iOS Camera & Photo Import Pre-Flight Reminder">
       <div>
         <h2 class="preflight-title">iOS Pre-Flight: Preserve Native JPG &amp; Original EXIF</h2>

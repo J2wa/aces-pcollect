@@ -49,6 +49,7 @@ import { generateUid, sha256Hex } from './crypto-utils.js';
 import * as db from './db.js';
 import { parseImageBinary, verifyHeicToJpgConversion } from './exif-parser.js';
 import {
+  buildDeliveryPackageZip,
   buildGovernedDeliveryPackage,
   buildInternalProgressReport,
   buildJsonBackup,
@@ -90,28 +91,35 @@ import {
   updateAiProgress,
   updateGlobalLoading
 } from './loading-ui.js';
-import { inspectOfflineCapabilities } from './offline-status.js';
 import { computeQuotaMetrics } from './quotas.js';
 import {
   buildImportTagDefaults,
   buildSubmissionDeviceLedger,
+  computeAdminSetQaSummary,
   computeCollectorSessionStage,
   getEffectiveRole,
   getTabsForRole,
+  inspectSessionForClose,
   isAdminUser,
   isEmployeeUser,
   isWorkspaceAuthenticated,
   normalizeTabForRole,
   OPTIONAL_CAPTURE_EFFECTS,
+  planBatchSetApproval,
   REQUIRED_BLUR_EFFECTS
 } from './role-workflow.js';
 import { buildShootingGuideHtml } from './shooting-guide.js';
 import {
   buildOriginalStoragePath,
+  DEFAULT_STORAGE_BLOCK_PCT,
+  DEFAULT_STORAGE_WARN_PCT,
+  DEFAULT_SUPABASE_STORAGE_LIMIT_MB,
   deleteImagesFromSupabase,
   downloadConsentPngFromSupabaseStorage,
   downloadOriginalFromSupabaseStorage,
+  evaluateSupabaseStorageQuota,
   fetchPublicVercelConfig,
+  fetchSupabaseStorageUsage,
   pullWorkspaceFromSupabase,
   pushWorkspaceToSupabase,
   resolveImageStoragePath,
@@ -132,8 +140,10 @@ import { buildDeliveryManifestXlsx } from './xlsx-writer.js';
 
 const state = {
   tab: 'capture', // Collector/Employee: 'capture' | 'sets' | 'guide' ; Admin: 'dashboard' | 'sets' | 'quotas' | 'devices-export'
-  exportSubTab: 'coordinator', // 'coordinator' | 'devices' | 'delivery' | 'supabase'
+  exportSubTab: 'delivery', // 'delivery' | 'devices' | 'supabase' | 'coordinator'
+  adminDashSubTab: 'review', // 'review' | 'gallery' | 'sessions'
   activeSetId: null,
+  lastWorkspaceSetId: null,
   setSearch: '',
   setFilter: 'all',
   collectorSetFilter: 'all',
@@ -164,8 +174,15 @@ const state = {
   conflicts: [],
   thumbnails: new Map(),
   selectedExportSetIds: new Set(),
+  selectedQaSetIds: new Set(),
+  selectedPhotoIds: new Set(),
   exportSelectInitialized: false,
-  offlineStatus: null,
+  serverStorageLimitMb: DEFAULT_SUPABASE_STORAGE_LIMIT_MB,
+  serverStorageWarnPct: DEFAULT_STORAGE_WARN_PCT,
+  serverStorageBlockPct: DEFAULT_STORAGE_BLOCK_PCT,
+  supabaseStorage: evaluateSupabaseStorageQuota({ configured: false }),
+  storageCheckInFlight: false,
+  storageServerFull: false,
   supabaseTestResult: null,
   adminAuth: {
     authenticated: false,
@@ -201,10 +218,10 @@ const headerLogo = document.getElementById('header-aces-logo');
 const roleBadge = document.getElementById('role-badge');
 const brandSub = document.getElementById('brand-sub');
 const viewRoot = document.getElementById('view-root');
+const storageQuotaBanner = document.getElementById('storage-quota-banner');
 const preflightBanner = document.getElementById('preflight-banner');
 const modalBackdrop = document.getElementById('modal-backdrop');
 const modalPanel = document.getElementById('modal-panel');
-const offlineBtn = document.getElementById('btn-offline-status');
 const headerSessionBtn = document.getElementById('btn-header-session');
 const openGuideBtn = document.getElementById('btn-open-guide');
 const adminPreviewToggleBtn = document.getElementById('btn-admin-preview-toggle');
@@ -370,12 +387,12 @@ function formatSessionElapsed(startedAtIso) {
 function updateSessionHeaderAndTimers() {
   const active = state.meta?.activeSession || null;
   const elapsed = active ? formatSessionElapsed(active.startedAt) : '';
-  const isCollector = getRole() === 'collector';
   if (headerSessionBtn) {
-    if (isCollector && active) {
+    if (active) {
       headerSessionBtn.hidden = false;
       headerSessionBtn.textContent = `Session · ${elapsed}`;
       headerSessionBtn.className = 'btn btn-pass btn-sm mono';
+      headerSessionBtn.title = 'View or end active collection session';
     } else {
       headerSessionBtn.hidden = true;
     }
@@ -405,15 +422,6 @@ function getConsentsBySetMap() {
     }
   }
   return map;
-}
-
-async function refreshOfflineStatus() {
-  const res = await inspectOfflineCapabilities();
-  state.offlineStatus = res;
-  if (offlineBtn) {
-    offlineBtn.textContent = res.statusLabel;
-    offlineBtn.className = `status-pill-btn ${res.badgeClass}`;
-  }
 }
 
 async function refreshData() {
@@ -460,6 +468,190 @@ function updatePreflightBanner() {
   if (!preflightBanner) return;
   const authed = isWorkspaceAuthenticated(state.adminAuth);
   preflightBanner.hidden = !authed || getRole() === 'admin' || Boolean(state.meta?.preflightDismissed);
+}
+
+function getSupabaseStoragePolicy() {
+  const cfg = state.meta?.supabaseConfig || {};
+  const rawLimit = Number(cfg.storageLimitMb);
+  const serverLimit = Number(state.serverStorageLimitMb);
+  const storageLimitMb = Number.isFinite(rawLimit) && rawLimit > 0
+    ? rawLimit
+    : (Number.isFinite(serverLimit) && serverLimit > 0 ? serverLimit : DEFAULT_SUPABASE_STORAGE_LIMIT_MB);
+  const warnPct = Number(state.serverStorageWarnPct) || DEFAULT_STORAGE_WARN_PCT;
+  const blockPct = Number(state.serverStorageBlockPct) || DEFAULT_STORAGE_BLOCK_PCT;
+  return {
+    storageLimitMb,
+    limitBytes: Math.max(1024, Math.round(storageLimitMb * 1024 * 1024)),
+    warnPct,
+    blockPct
+  };
+}
+
+function computeLocalPendingUploadBytes(excludeImageIds = null) {
+  let sum = 0;
+  for (const im of state.images || []) {
+    if (!im || isImageSuperseded(im) || im.isTestFixture) continue;
+    if (im.storagePath) continue;
+    if (excludeImageIds && excludeImageIds.has(im.id)) continue;
+    sum += Math.max(0, Number(im.byteLength) || 0);
+  }
+  return sum;
+}
+
+function getEffectiveStorageQuota({ incomingBytes = 0, excludePendingIds = null } = {}) {
+  const cfg = state.meta?.supabaseConfig || {};
+  const configured = Boolean(cfg.url && cfg.anonKey);
+  const policy = getSupabaseStoragePolicy();
+  const cloudUsedBytes = Math.max(0, Number(state.supabaseStorage?.usedBytes) || 0);
+  const pendingLocalBytes = configured ? computeLocalPendingUploadBytes(excludePendingIds) : 0;
+  return evaluateSupabaseStorageQuota({
+    usedBytes: cloudUsedBytes,
+    limitBytes: policy.limitBytes,
+    incomingBytes,
+    pendingLocalBytes,
+    warnPct: policy.warnPct,
+    blockPct: policy.blockPct,
+    serverReportedFull: Boolean(state.storageServerFull),
+    configured,
+    objectCount: Number(state.supabaseStorage?.objectCount) || 0,
+    source: configured ? (state.supabaseStorage?.source || 'metadata-estimate') : 'unconfigured',
+    checkedAt: state.supabaseStorage?.checkedAt || null,
+    error: state.supabaseStorage?.error || null
+  });
+}
+
+function updateStorageQuotaBanner() {
+  if (!storageQuotaBanner) return;
+  if (!isWorkspaceAuthenticated(state.adminAuth)) {
+    storageQuotaBanner.hidden = true;
+    storageQuotaBanner.innerHTML = '';
+    return;
+  }
+
+  const q = getEffectiveStorageQuota();
+  if (!q.configured || (q.status !== 'warning' && q.status !== 'blocked')) {
+    storageQuotaBanner.hidden = true;
+    storageQuotaBanner.innerHTML = '';
+    return;
+  }
+
+  const isAdmin = getRole() === 'admin';
+  const pctWidth = Math.min(100, q.usedPct);
+  const statusTitle = q.isFull
+    ? 'Supabase Storage Full — Image Uploads Stopped'
+    : `Warning: Supabase Storage Nearly Full (${q.usedPct}%)`;
+
+  storageQuotaBanner.className = `storage-quota-banner ${q.isFull ? 'is-blocked' : 'is-warn'}`;
+  storageQuotaBanner.hidden = false;
+  storageQuotaBanner.innerHTML = `
+    <div class="storage-banner-main">
+      <div class="storage-banner-title">${esc(statusTitle)}</div>
+      <p class="storage-banner-body">
+        ${esc(q.reason)}
+        <br>
+        <strong>${esc(formatBytes(q.effectiveUsedBytes))}</strong> / <strong>${esc(formatBytes(q.limitBytes))}</strong> (${q.usedPct}%)${q.pendingLocalBytes > 0 ? ` • includes ${esc(formatBytes(q.pendingLocalBytes))} pending local photo(s)` : ''}.
+        ${!isAdmin && q.isFull ? ' Please contact an Admin to free space or expand storage before taking/uploading more photos.' : ''}
+      </p>
+      <div class="storage-meter-track" aria-hidden="true">
+        <div class="storage-meter-fill ${q.isFull ? 'is-blocked' : 'is-warn'}" style="width:${pctWidth}%;"></div>
+      </div>
+    </div>
+    ${isAdmin ? `
+      <div class="row-gap">
+        <button id="btn-storage-banner-refresh" class="btn btn-secondary btn-sm" type="button" ${state.storageCheckInFlight ? 'disabled' : ''}>${state.storageCheckInFlight ? 'Checking…' : 'Check Usage'}</button>
+        <button id="btn-storage-banner-manage" class="btn ${q.isFull ? 'btn-danger' : 'btn-primary'} btn-sm" type="button">Manage Storage</button>
+      </div>
+    ` : ''}
+  `;
+
+  if (isAdmin) {
+    document.getElementById('btn-storage-banner-refresh')?.addEventListener('click', async () => {
+      await refreshSupabaseStorageStatus({ force: true, silent: false });
+    });
+    document.getElementById('btn-storage-banner-manage')?.addEventListener('click', () => {
+      state.exportSubTab = 'supabase';
+      setActiveTab('devices-export');
+    });
+  }
+}
+
+function markSupabaseStorageFull(reason = '') {
+  state.storageServerFull = true;
+  if (state.supabaseStorage) {
+    state.supabaseStorage = {
+      ...state.supabaseStorage,
+      serverReportedFull: true,
+      error: reason || state.supabaseStorage.error || null
+    };
+  }
+  updateStorageQuotaBanner();
+  if (modalBackdrop?.classList.contains('hidden') && !document.activeElement?.closest('#form-supabase-cfg')) {
+    render();
+  }
+}
+
+async function refreshSupabaseStorageStatus({ force = false, silent = true } = {}) {
+  const cfg = state.meta?.supabaseConfig || {};
+  const policy = getSupabaseStoragePolicy();
+
+  if (!cfg.url || !cfg.anonKey) {
+    state.storageServerFull = false;
+    state.supabaseStorage = evaluateSupabaseStorageQuota({
+      configured: false,
+      limitBytes: policy.limitBytes,
+      warnPct: policy.warnPct,
+      blockPct: policy.blockPct,
+      source: 'unconfigured'
+    });
+    updateStorageQuotaBanner();
+    return state.supabaseStorage;
+  }
+
+  if (
+    !force &&
+    state.supabaseStorage?.checkedAt &&
+    Date.now() - Date.parse(state.supabaseStorage.checkedAt) < 30000
+  ) {
+    return getEffectiveStorageQuota();
+  }
+
+  if (state.storageCheckInFlight) return getEffectiveStorageQuota();
+  state.storageCheckInFlight = true;
+  const prevEffectiveStatus = getEffectiveStorageQuota().status;
+
+  try {
+    const cloudStatus = await fetchSupabaseStorageUsage({
+      url: cfg.url,
+      anonKey: cfg.anonKey,
+      limitMb: policy.storageLimitMb,
+      warnPct: policy.warnPct,
+      blockPct: policy.blockPct,
+      fallbackLocalImages: state.images,
+      pendingLocalBytes: 0
+    });
+
+    if (
+      (cloudStatus.source === 'rpc' || cloudStatus.source === 'storage-list') &&
+      cloudStatus.usedBytes < cloudStatus.blockLimitBytes
+    ) {
+      state.storageServerFull = false;
+    }
+
+    state.supabaseStorage = cloudStatus;
+    const effective = getEffectiveStorageQuota();
+    updateStorageQuotaBanner();
+
+    if (
+      !document.activeElement?.closest('#form-supabase-cfg') &&
+      modalBackdrop?.classList.contains('hidden') &&
+      effective.status !== prevEffectiveStatus
+    ) {
+      render();
+    }
+    return effective;
+  } finally {
+    state.storageCheckInFlight = false;
+  }
 }
 
 function setActiveTab(tab) {
@@ -700,6 +892,9 @@ function renderWorkspaceLoginPage() {
         showToast(`Signed in as Admin (${res.email}).`, 'pass');
         render();
         if (navigator.onLine) {
+          if (state.meta?.supabaseConfig?.url && state.meta?.supabaseConfig?.anonKey) {
+            refreshSupabaseStorageStatus({ force: true, silent: true });
+          }
           await pullFromSupabaseAndHydrate({ silent: true });
         }
       } else {
@@ -711,6 +906,9 @@ function renderWorkspaceLoginPage() {
         showToast(`Signed in as ${resolvedName} (${res.email}).`, 'pass');
         render();
         if (navigator.onLine) {
+          if (state.meta?.supabaseConfig?.url && state.meta?.supabaseConfig?.anonKey) {
+            refreshSupabaseStorageStatus({ force: true, silent: true });
+          }
           hydrateMissingRemoteThumbnails(state.images);
         }
       }
@@ -731,6 +929,7 @@ function render() {
 
   if (!isWorkspaceAuthenticated(state.adminAuth)) {
     updatePreflightBanner();
+    updateStorageQuotaBanner();
     renderWorkspaceLoginPage();
     renderGlobalActivityBars();
     return;
@@ -738,6 +937,7 @@ function render() {
 
   const role = getRole();
   updatePreflightBanner();
+  updateStorageQuotaBanner();
 
   if (role === 'collector') {
     if (state.tab === 'capture') {
@@ -850,8 +1050,8 @@ async function syncSessionUploadState(sessionRecord, { uploadOriginals = true, s
   }
 
   if (typeof navigator !== 'undefined' && !navigator.onLine) {
-    await updateMetaSessionAndQueue({ uploadStatus: 'Queued Offline', uploadedForQa: false }, 'enqueue');
-    return { ok: false, queued: true, reason: 'Offline — queued for automatic upload once online' };
+    await updateMetaSessionAndQueue({ uploadStatus: 'Queued for Upload', uploadedForQa: false }, 'enqueue');
+    return { ok: false, queued: true, reason: 'No active connection — queued to upload once connected' };
   }
 
   const optimHistory = (state.meta?.sessionHistory || []).map((s) => (
@@ -878,6 +1078,29 @@ async function syncSessionUploadState(sessionRecord, { uploadOriginals = true, s
       : new Map();
     const allImagesNow = Array.from(localImgsById.values());
 
+    let preQuota = null;
+    if (uploadOriginals) {
+      const batchUploadImgs = stampedSessionImgs.filter(
+        (im) => !im.isTestFixture && !im.storagePath && rawMap.has(im.id)
+      );
+      const batchIncomingBytes = batchUploadImgs.reduce((sum, im) => sum + (Number(im.byteLength) || 0), 0);
+      const excludeIds = new Set(batchUploadImgs.map((im) => im.id));
+      preQuota = getEffectiveStorageQuota({
+        incomingBytes: batchIncomingBytes,
+        excludePendingIds: excludeIds
+      });
+      if (preQuota.uploadBlocked) {
+        const stopMsg = preQuota.reason || 'Supabase storage is full — uploading more images has been stopped.';
+        await updateMetaSessionAndQueue({
+          uploadedForQa: false,
+          uploadStatus: 'Storage Full',
+          uploadError: stopMsg
+        }, 'enqueue');
+        updateStorageQuotaBanner();
+        return { ok: false, queued: true, storageFull: true, reason: stopMsg };
+      }
+    }
+
     const res = await pushWorkspaceToSupabase({
       url: supaCfg.url,
       anonKey: supaCfg.anonKey,
@@ -900,6 +1123,7 @@ async function syncSessionUploadState(sessionRecord, { uploadOriginals = true, s
       uploadConsents: uploadOriginals,
       onlySetIds: setIds.length > 0 ? setIds : null,
       strictStorage: Boolean(uploadOriginals && rawMap.size > 0),
+      storageStatus: preQuota,
       onProgress: ({ phase, current, total, phaseCurrent, phaseTotal, label }) => {
         const msg = phase === 'originals'
           ? `Uploading original ${phaseCurrent}/${phaseTotal}: ${label}`
@@ -945,15 +1169,22 @@ async function syncSessionUploadState(sessionRecord, { uploadOriginals = true, s
       storageUploaded: res.storageUploaded,
       uploadError: null
     }, 'dequeue');
+    if (uploadOriginals) {
+      await refreshSupabaseStorageStatus({ force: true, silent: true });
+    }
 
     return { ok: true, ...res };
   } catch (err) {
+    const hitFull = Boolean(err?.code === 'SUPABASE_STORAGE_FULL' || err?.storageFull);
     await updateMetaSessionAndQueue({
       uploadedForQa: false,
-      uploadStatus: 'Retry Needed',
+      uploadStatus: hitFull ? 'Storage Full' : 'Retry Needed',
       uploadError: err?.message || 'Upload error'
     }, 'enqueue');
-    return { ok: false, queued: true, reason: err?.message || 'Upload failed' };
+    if (hitFull) {
+      markSupabaseStorageFull(err.message);
+    }
+    return { ok: false, queued: true, storageFull: hitFull, reason: err?.message || 'Upload failed' };
   } finally {
     if (showGlobalProgress) finishGlobalLoading();
   }
@@ -1018,6 +1249,11 @@ async function permanentlyDeleteImages(imagesToDelete = [], { syncCloud = true }
   }
 
   await refreshData();
+  if (cloudDeleted > 0) {
+    await refreshSupabaseStorageStatus({ force: true, silent: true });
+  } else {
+    updateStorageQuotaBanner();
+  }
   return { localDeleted: ids.length, cloudDeleted, queued };
 }
 
@@ -1098,9 +1334,25 @@ async function retryPendingQaUploads({ silent = false } = {}) {
           const remaining = delDescs.filter((d) => !deletedSet.has(d.id));
           await db.setMetaKey('pendingCloudDeleteImages', remaining);
           await refreshData();
+          await refreshSupabaseStorageStatus({ force: true, silent: true });
         }
       } catch {
         // Keep tombstones queued for next online attempt
+      }
+    }
+
+    if (pendingSessions.length > 0 || pendingSets.length > 0) {
+      const retryQuota = getEffectiveStorageQuota();
+      if (retryQuota.configured && retryQuota.isFull) {
+        updateStorageQuotaBanner();
+        if (!silent) {
+          showToast(
+            retryQuota.reason || 'Queued uploads paused — Supabase storage is full.',
+            'danger',
+            5500
+          );
+        }
+        return;
       }
     }
 
@@ -1119,12 +1371,16 @@ async function retryPendingQaUploads({ silent = false } = {}) {
       }
       const res = await syncSessionUploadState(sess, { uploadOriginals: true, showGlobalProgress: false });
       if (res.ok) uploadedCount++;
+      if (res.storageFull) break;
     }
-    for (const setId of pendingSets) {
-      itemIdx++;
-      updateGlobalLoading({ current: itemIdx, total: Math.max(1, totalQueued), detail: `Uploading ${setId}…` });
-      const res = await submitSetForQa(setId, { silent: true, manageGlobalLoading: false });
-      if (res.ok) uploadedCount++;
+    if (!getEffectiveStorageQuota().isFull) {
+      for (const setId of pendingSets) {
+        itemIdx++;
+        updateGlobalLoading({ current: itemIdx, total: Math.max(1, totalQueued), detail: `Uploading ${setId}…` });
+        const res = await submitSetForQa(setId, { silent: true, manageGlobalLoading: false });
+        if (res.ok) uploadedCount++;
+        if (res.storageFull) break;
+      }
     }
     if (uploadedCount > 0 || deletedCount > 0) {
       const msgParts = [];
@@ -1337,6 +1593,7 @@ async function pullFromSupabaseAndHydrate({ silent = false } = {}) {
     await db.applySupabasePull(pulled);
     state.cloudThumbFailed.clear();
     await refreshData();
+    await refreshSupabaseStorageStatus({ force: true, silent: true });
     if (!silent) {
       showToast(`Pulled ${pulled.sets.length} Set(s) & ${pulled.images.length} uploaded photo(s) from Supabase.`, 'pass');
     }
@@ -1432,9 +1689,9 @@ async function submitSetForQa(setId, { silent = false, manageGlobalLoading = tru
       return { ok: false, queued: true, reason: 'Supabase not configured.' };
     }
     if (typeof navigator !== 'undefined' && !navigator.onLine) {
-      await updateSetQueue('Queued for upload', { lastUploadError: 'Device offline' }, 'enqueue');
-      if (!silent) showToast(`${set.setId} named & Queued for upload — will auto-submit when online.`, 'warn', 4500);
-      return { ok: false, queued: true, reason: 'Device offline.' };
+      await updateSetQueue('Queued for upload', { lastUploadError: 'No active connection' }, 'enqueue');
+      if (!silent) showToast(`${set.setId} named & Queued for upload — will auto-submit when connected.`, 'warn', 4500);
+      return { ok: false, queued: true, reason: 'No active connection.' };
     }
 
     const activeImgs = updatedImgs.filter((i) => !isImageSuperseded(i) && !i.isTestFixture);
@@ -1449,6 +1706,21 @@ async function submitSetForQa(setId, { silent = false, manageGlobalLoading = tru
     }
     if (activeImgs.length > 0 && rawMap.size === 0) {
       throw new Error('Original image bytes not found in local IndexedDB or remote Storage.');
+    }
+
+    const batchUploadImgs = activeImgs.filter((im) => !im.storagePath && rawMap.has(im.id));
+    const batchIncomingBytes = batchUploadImgs.reduce((sum, im) => sum + (Number(im.byteLength) || 0), 0);
+    const excludeIds = new Set(batchUploadImgs.map((im) => im.id));
+    const preQuota = getEffectiveStorageQuota({
+      incomingBytes: batchIncomingBytes,
+      excludePendingIds: excludeIds
+    });
+    if (preQuota.uploadBlocked) {
+      const stopMsg = preQuota.reason || 'Supabase storage is full — uploading more images has been stopped.';
+      await updateSetQueue('Queued for upload', { lastUploadError: stopMsg }, 'enqueue');
+      updateStorageQuotaBanner();
+      if (!silent) showToast(stopMsg, 'danger', 5500);
+      return { ok: false, queued: true, storageFull: true, reason: stopMsg };
     }
 
     const res = await pushWorkspaceToSupabase({
@@ -1484,6 +1756,7 @@ async function submitSetForQa(setId, { silent = false, manageGlobalLoading = tru
       uploadConsents: true,
       onlySetIds: [setId],
       strictStorage: true,
+      storageStatus: preQuota,
       onProgress: ({ phase, current, total, phaseCurrent, phaseTotal, label }) => {
         if (!manageGlobalLoading) return;
         const msg = phase === 'originals'
@@ -1515,6 +1788,7 @@ async function submitSetForQa(setId, { silent = false, manageGlobalLoading = tru
       { submittedForQaAt: res.syncedAt, lastUploadError: null },
       'dequeue'
     );
+    await refreshSupabaseStorageStatus({ force: true, silent: true });
 
     if (!silent) {
       showToast(
@@ -1525,15 +1799,19 @@ async function submitSetForQa(setId, { silent = false, manageGlobalLoading = tru
     }
     return { ok: true, ...res };
   } catch (err) {
+    const hitFull = Boolean(err?.code === 'SUPABASE_STORAGE_FULL' || err?.storageFull);
     await updateSetQueue(
       'Queued for upload',
       { lastUploadError: err?.message || 'Upload error' },
       'enqueue'
     );
-    if (!silent) {
+    if (hitFull) {
+      markSupabaseStorageFull(err.message);
+      if (!silent) showToast(err.message, 'danger', 5500);
+    } else if (!silent) {
       showToast(`Upload failed (${err?.message || 'error'}). Set marked Queued for upload.`, 'warn', 5000);
     }
-    return { ok: false, queued: true, reason: err?.message || 'Upload error' };
+    return { ok: false, queued: true, storageFull: hitFull, reason: err?.message || 'Upload error' };
   } finally {
     state.submittingSetId = null;
     if (manageGlobalLoading) finishGlobalLoading();
@@ -1580,6 +1858,500 @@ async function applyAdminQaAction(set, img, qaStatus, reshootReason = '') {
     }
   }
   return nextImg;
+}
+
+async function approveSetImages(set, { includeFlagged = true, buttonEl = null } = {}) {
+  if (!set?.setId) return { approvedCount: 0 };
+  const setImgs = state.images.filter(
+    (i) => i.setId === set.setId && !isImageSuperseded(i) && !i.isTestFixture
+  );
+  const setCons = state.consents.filter(
+    (c) => c.setId === set.setId || (Array.isArray(c.setIds) && c.setIds.includes(set.setId))
+  );
+  const summary = computeAdminSetQaSummary(set, setImgs, setCons);
+  const unresolvedIds = new Set(
+    summary.unresolvedFlaggedItems.map((f) => f.item?.imageId || f.item?.image?.id).filter(Boolean)
+  );
+
+  const targets = setImgs.filter((im) => {
+    if (isImageRejectedOrHeld(im)) return false;
+    if (im.qaStatus === 'Internally Approved') return false;
+    if (!includeFlagged && unresolvedIds.has(im.id)) return false;
+    return true;
+  });
+
+  if (targets.length === 0) {
+    showToast('No pending photos left to approve in this Set.', 'info');
+    return { approvedCount: 0 };
+  }
+
+  const reviewer = state.adminAuth?.authenticated
+    ? `Admin (${state.adminAuth.email})`
+    : (state.meta?.activeReviewerId || 'Reviewer-1');
+
+  const done = buttonEl ? setButtonLoading(buttonEl, 'Approving…') : () => {};
+  try {
+    const updated = targets.map((im) => ({
+      ...im,
+      qaStatus: 'Internally Approved',
+      qcStatus: 'Pass',
+      qaReviewerId: reviewer,
+      collectorEscalatedToQa: false,
+      revision: (Number(im.revision) || 1) + 1
+    }));
+    await db.updateImagesBatch(updated);
+    await refreshData();
+    if (!set.isDraft) state.selectedExportSetIds.add(set.setId);
+
+    const supaCfg = state.meta?.supabaseConfig || {};
+    if (supaCfg.url && supaCfg.anonKey && navigator.onLine) {
+      try {
+        await pushWorkspaceToSupabase({
+          url: supaCfg.url,
+          anonKey: supaCfg.anonKey,
+          workspaceId: supaCfg.workspaceId || 'default',
+          campaign: state.meta?.campaign,
+          governance: state.meta?.governance,
+          meta: state.meta,
+          devices: state.devices,
+          allocations: state.allocations,
+          sets: [set],
+          images: updated,
+          consents: [],
+          sessionHistory: state.meta?.sessionHistory || [],
+          uploadOriginals: false,
+          onlySetIds: [set.setId]
+        });
+      } catch {
+        // Offline / network errors still preserve local IndexedDB approval
+      }
+    }
+
+    showToast(
+      `Approved ${updated.length} photo(s) in ${set.setId} — ready to export.`,
+      'pass',
+      3500
+    );
+    return { approvedCount: updated.length };
+  } finally {
+    done();
+  }
+}
+
+async function approveMultipleSets(targetSets = [], { includeFlagged = true, includeReshoot = false, buttonEl = null } = {}) {
+  const validSets = (targetSets || []).filter((s) => s?.setId && !s.isDraft);
+  if (validSets.length === 0) {
+    showToast('Select at least one non-draft Set first.', 'info');
+    return { approvedCount: 0, approvedSetCount: 0 };
+  }
+
+  const plan = planBatchSetApproval(validSets, state.images, { includeFlagged, includeReshoot });
+  if (plan.totalToApprove === 0) {
+    showToast('No pending photos left to approve across selected Sets.', 'info');
+    return { approvedCount: 0, approvedSetCount: 0 };
+  }
+
+  const reviewer = state.adminAuth?.authenticated
+    ? `Admin (${state.adminAuth.email})`
+    : (state.meta?.activeReviewerId || 'Reviewer-1');
+
+  const done = buttonEl ? setButtonLoading(buttonEl, 'Batch Approving…') : () => {};
+  startGlobalLoading({
+    kind: 'sync',
+    title: 'Batch Approving Sets',
+    detail: `Approving ${plan.totalToApprove} photo(s) across ${plan.targetSetIds.length} Set(s)…`
+  });
+
+  try {
+    const targetImgIdSet = new Set(plan.targetImageIds);
+    const updated = state.images
+      .filter((im) => im && targetImgIdSet.has(im.id))
+      .map((im) => ({
+        ...im,
+        qaStatus: 'Internally Approved',
+        qcStatus: 'Pass',
+        qaReviewerId: reviewer,
+        collectorEscalatedToQa: false,
+        reshootReason: null,
+        revision: (Number(im.revision) || 1) + 1
+      }));
+
+    await db.updateImagesBatch(updated);
+    await refreshData();
+
+    for (const sid of plan.targetSetIds) {
+      state.selectedExportSetIds.add(sid);
+      state.selectedQaSetIds.delete(sid);
+    }
+
+    const pushedSetObjs = validSets.filter((s) => plan.targetSetIds.includes(s.setId));
+    const supaCfg = state.meta?.supabaseConfig || {};
+    if (supaCfg.url && supaCfg.anonKey && navigator.onLine) {
+      try {
+        await pushWorkspaceToSupabase({
+          url: supaCfg.url,
+          anonKey: supaCfg.anonKey,
+          workspaceId: supaCfg.workspaceId || 'default',
+          campaign: state.meta?.campaign,
+          governance: state.meta?.governance,
+          meta: state.meta,
+          devices: state.devices,
+          allocations: state.allocations,
+          sets: pushedSetObjs,
+          images: updated,
+          consents: [],
+          sessionHistory: state.meta?.sessionHistory || [],
+          uploadOriginals: false,
+          onlySetIds: plan.targetSetIds
+        });
+      } catch {
+        // Local IndexedDB QA decisions remain preserved if cloud sync fails
+      }
+    }
+
+    showToast(
+      `Batch approved ${updated.length} photo(s) across ${plan.targetSetIds.length} Set(s) — ready to export.`,
+      'pass',
+      4000
+    );
+    return { approvedCount: updated.length, approvedSetCount: plan.targetSetIds.length };
+  } finally {
+    finishGlobalLoading();
+    done();
+  }
+}
+
+async function batchUpdateSelectedPhotosInSet(
+  set,
+  photoIds = [],
+  { qaStatus = 'Internally Approved', reshootReason = '', buttonEl = null } = {}
+) {
+  if (!set?.setId) return { updatedCount: 0 };
+  const idSet = new Set((photoIds || []).filter(Boolean));
+  const targets = state.images.filter(
+    (im) => im && im.setId === set.setId && idSet.has(im.id) && !isImageSuperseded(im) && !im.isTestFixture
+  );
+  if (targets.length === 0) {
+    showToast('Select at least one photo first.', 'info');
+    return { updatedCount: 0 };
+  }
+
+  const reviewer = state.adminAuth?.authenticated
+    ? `Admin (${state.adminAuth.email})`
+    : (state.meta?.activeReviewerId || 'Reviewer-1');
+
+  const done = buttonEl
+    ? setButtonLoading(buttonEl, qaStatus === 'Internally Approved' ? 'Approving…' : 'Updating…')
+    : () => {};
+  try {
+    const updated = targets.map((im) => ({
+      ...im,
+      qaStatus,
+      qcStatus: qaStatus === 'Internally Approved' ? 'Pass' : 'Needs Re-shoot',
+      qaReviewerId: reviewer,
+      collectorEscalatedToQa: false,
+      reshootReason: qaStatus === 'Needs Reshoot' ? (reshootReason || 'Reshoot requested by Admin QA') : null,
+      revision: (Number(im.revision) || 1) + 1
+    }));
+
+    await db.updateImagesBatch(updated);
+    for (const pid of idSet) state.selectedPhotoIds.delete(pid);
+    await refreshData();
+    if (qaStatus === 'Internally Approved' && !set.isDraft) {
+      state.selectedExportSetIds.add(set.setId);
+    }
+
+    const supaCfg = state.meta?.supabaseConfig || {};
+    if (supaCfg.url && supaCfg.anonKey && navigator.onLine) {
+      try {
+        await pushWorkspaceToSupabase({
+          url: supaCfg.url,
+          anonKey: supaCfg.anonKey,
+          workspaceId: supaCfg.workspaceId || 'default',
+          campaign: state.meta?.campaign,
+          governance: state.meta?.governance,
+          meta: state.meta,
+          devices: state.devices,
+          allocations: state.allocations,
+          sets: [set],
+          images: updated,
+          consents: [],
+          sessionHistory: state.meta?.sessionHistory || [],
+          uploadOriginals: false,
+          onlySetIds: [set.setId]
+        });
+      } catch {
+        // Local IndexedDB QA decisions remain preserved if cloud sync fails
+      }
+    }
+
+    showToast(
+      qaStatus === 'Internally Approved'
+        ? `Batch approved ${updated.length} photo(s) ✓`
+        : `Requested reshoot for ${updated.length} photo(s).`,
+      qaStatus === 'Internally Approved' ? 'pass' : 'warn',
+      3500
+    );
+    return { updatedCount: updated.length };
+  } finally {
+    done();
+  }
+}
+
+async function collectRawFilesForExport(targetImages = [], { onProgress = null } = {}) {
+  const ids = (targetImages || []).map((i) => i.id).filter(Boolean);
+  const [rawMap, heicMap] = await Promise.all([
+    db.getRawFilesMap(ids),
+    db.getHeicOriginalsMap(ids)
+  ]);
+
+  const missing = (targetImages || []).filter(
+    (i) => i?.id && !isImageSuperseded(i) && !i.isTestFixture && !rawMap.has(i.id)
+  );
+
+  for (let idx = 0; idx < missing.length; idx++) {
+    const img = missing[idx];
+    if (onProgress) {
+      onProgress({
+        current: idx,
+        total: missing.length,
+        fileName: img.deliveryFileName || img.originalFileName || img.id
+      });
+    }
+    const buf = await ensureLocalOriginalBuffer(img);
+    if (buf) {
+      rawMap.set(img.id, buf);
+    }
+  }
+
+  const remainingMissing = missing.filter((i) => !rawMap.has(i.id)).length;
+  return {
+    rawBuffersByImageId: rawMap,
+    heicOriginalsByImageId: heicMap,
+    missingCount: remainingMissing
+  };
+}
+
+async function quickExportSetsFiles(setsSubset, { format = 'zip', label = '', buttonEl = null } = {}) {
+  const validSets = (setsSubset || []).filter((s) => {
+    if (!s || s.isDraft) return false;
+    return state.images.some((i) => i.setId === s.setId && !isImageSuperseded(i) && !i.isTestFixture);
+  });
+
+  if (validSets.length === 0) {
+    showToast('Select at least one non-draft Set with imported photos to export.', 'warn');
+    return;
+  }
+
+  const imgMap = getImagesBySetMap();
+  const conMap = getConsentsBySetMap();
+  const dateStamp = new Date().toISOString().slice(0, 10);
+  const singleFolder = validSets.length === 1 ? computeSetFolderName(validSets[0]) : '';
+
+  const done = buttonEl ? setButtonLoading(buttonEl, format === 'xlsx' ? 'Generating Excel…' : 'Exporting ZIP…') : () => {};
+  startGlobalLoading({
+    kind: 'export',
+    title: format === 'xlsx' ? 'Generating Delivery Excel' : `Exporting ${label || `${validSets.length} Set(s)`}`,
+    current: 0,
+    total: validSets.length,
+    detail: format === 'xlsx' ? 'Compiling metadata rows…' : 'Preparing original .JPG files…'
+  });
+
+  try {
+    if (format === 'xlsx') {
+      let imageRows = buildManifestRows({
+        sets: validSets,
+        imagesBySetId: imgMap,
+        devices: state.devices,
+        excludeNonDeliverable: true
+      });
+      if (imageRows.length === 0) {
+        imageRows = buildManifestRows({
+          sets: validSets,
+          imagesBySetId: imgMap,
+          devices: state.devices,
+          excludeNonDeliverable: false
+        });
+      }
+      if (imageRows.length === 0) {
+        showToast('No image rows found to include in Excel.', 'warn');
+        return;
+      }
+      const xlsxBytes = buildDeliveryManifestXlsx({ imageRows, devices: state.devices });
+      const fileName = singleFolder
+        ? `${singleFolder}_Manifest.xlsx`
+        : `ACES_Delivery_Manifest_${dateStamp}.xlsx`;
+      triggerDownload(xlsxBytes, fileName, 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+      showToast(`Downloaded ${fileName} (${imageRows.length} rows).`, 'pass', 4000);
+      return;
+    }
+
+    const setIdSet = new Set(validSets.map((s) => s.setId));
+    const targetImgs = state.images.filter(
+      (i) => setIdSet.has(i.setId) && !isImageSuperseded(i) && !i.isTestFixture
+    );
+
+    const { rawBuffersByImageId, heicOriginalsByImageId, missingCount } = await collectRawFilesForExport(
+      targetImgs,
+      {
+        onProgress: ({ current, total, fileName }) => {
+          updateGlobalLoading({
+            current,
+            total: Math.max(1, total),
+            detail: `Fetching cloud original: ${fileName}`
+          });
+        }
+      }
+    );
+
+    updateGlobalLoading({
+      current: validSets.length,
+      total: validSets.length,
+      detail: 'Packaging untouched .JPGs & Delivery_Manifest.xlsx…'
+    });
+
+    const pkg = buildDeliveryPackageZip({
+      sets: validSets,
+      imagesBySetId: imgMap,
+      rawBuffersByImageId,
+      heicOriginalsByImageId,
+      consentsBySetId: conMap,
+      devices: state.devices
+    });
+
+    if (pkg.stats.jpegCount === 0 && pkg.stats.heicCount === 0) {
+      showToast('Original photo files are not cached locally yet. Click Refresh Cloud Uploads first.', 'warn', 5000);
+      return;
+    }
+
+    const zipBytes = pkg.toUint8Array();
+    const fileName = singleFolder
+      ? `${singleFolder}_Export.zip`
+      : `ACES_Export_${validSets.length}Sets_${dateStamp}.zip`;
+    triggerDownload(zipBytes, fileName, 'application/zip');
+    showToast(
+      `Downloaded ${fileName} (${pkg.stats.jpegCount} JPGs${missingCount > 0 ? `, ${missingCount} cloud-only skipped` : ''}).`,
+      missingCount > 0 ? 'warn' : 'pass',
+      4500
+    );
+  } catch (err) {
+    showToast(err.message, 'danger', 5000);
+  } finally {
+    finishGlobalLoading();
+    done();
+  }
+}
+
+function openQuickExportModal(defaultSets = null) {
+  const imgMap = getImagesBySetMap();
+  const conMap = getConsentsBySetMap();
+
+  const exportable = state.sets
+    .filter((s) => !s.isDraft && (imgMap.get(s.setId) || []).some((i) => !isImageSuperseded(i) && !i.isTestFixture))
+    .map((s) => {
+      const sImgs = imgMap.get(s.setId) || [];
+      const sCons = conMap.get(s.setId) || [];
+      const qaSummary = computeAdminSetQaSummary(s, sImgs, sCons);
+      return { set: s, qaSummary, folderName: qaSummary.workflow.validation.folderName };
+    });
+
+  const approvedSetIds = exportable.filter((x) => x.qaSummary.setApproved).map((x) => x.set.setId);
+  const readySetIds = exportable.filter((x) => x.qaSummary.workflow.validation.ready).map((x) => x.set.setId);
+  const selectedIds = new Set(
+    defaultSets && defaultSets.length > 0
+      ? defaultSets.map((s) => s.setId)
+      : (approvedSetIds.length > 0 ? approvedSetIds : exportable.map((x) => x.set.setId))
+  );
+
+  const renderModal = () => {
+    const selectedItems = exportable.filter((x) => selectedIds.has(x.set.setId));
+    const totalJpgs = selectedItems.reduce((sum, x) => sum + x.qaSummary.exportableCount, 0);
+
+    openModal(`
+      <div class="section-header">
+        <div>
+          <h2 class="section-title">Quick Export Files &amp; Manifest</h2>
+          <p class="section-subtitle">Downloads untouched raw .JPG folders, Consent PNG/JSONs &amp; 2-sheet Delivery_Manifest.xlsx (auto-fetches cloud originals if needed)</p>
+        </div>
+        <button id="btn-close-modal" class="btn btn-ghost btn-sm" type="button">Close</button>
+      </div>
+
+      ${exportable.length === 0 ? `
+        <div class="empty-state" style="padding:20px 12px;">
+          <p style="margin:0; font-weight:600;">No non-draft Sets with photos available yet.</p>
+        </div>
+      ` : `
+        <div class="row-gap" style="margin-bottom:10px;">
+          <button id="btn-qe-preset-approved" class="btn btn-pass btn-sm" type="button" ${approvedSetIds.length === 0 ? 'disabled' : ''}>Approved Sets (${approvedSetIds.length})</button>
+          <button id="btn-qe-preset-ready" class="btn btn-secondary btn-sm" type="button" ${readySetIds.length === 0 ? 'disabled' : ''}>Ready Sets (${readySetIds.length})</button>
+          <button id="btn-qe-preset-all" class="btn btn-secondary btn-sm" type="button">All With Photos (${exportable.length})</button>
+        </div>
+
+        <div class="stack-sm" style="max-height:260px; overflow-y:auto; padding-right:2px;">
+          ${exportable.map(({ set, qaSummary, folderName }) => `
+            <label style="display:flex; align-items:center; justify-content:space-between; gap:8px; padding:9px 11px; border:1px solid var(--border); border-radius:10px; background:var(--surface-subtle); cursor:pointer;">
+              <span style="display:flex; align-items:center; gap:9px; min-width:0;">
+                <input type="checkbox" data-qe-set="${esc(set.setId)}" ${selectedIds.has(set.setId) ? 'checked' : ''}>
+                <span style="min-width:0;">
+                  <div class="mono" style="font-weight:700; font-size:0.84rem; word-break:break-all;">${esc(folderName)}</div>
+                  <div style="font-size:0.74rem; color:var(--ink-secondary);">${qaSummary.approvedCount}/${qaSummary.totalPhotos} approved • ${qaSummary.exportableCount} deliverable JPG(s)</div>
+                </span>
+              </span>
+              <span class="badge ${qaSummary.setApproved ? 'badge-pass' : (qaSummary.unresolvedFlaggedCount > 0 ? 'badge-warn' : 'badge-info')}">${esc(qaSummary.stageLabel)}</span>
+            </label>
+          `).join('')}
+        </div>
+
+        <div class="row-gap" style="justify-content:space-between; margin-top:14px; padding-top:12px; border-top:1px solid var(--border);">
+          <button id="btn-qe-open-delivery" class="btn btn-ghost btn-sm" type="button">Encrypted Client Delivery →</button>
+          <div class="row-gap">
+            <button id="btn-qe-download-xlsx" class="btn btn-secondary btn-sm" type="button" ${selectedItems.length === 0 ? 'disabled' : ''}>Excel Only (.xlsx)</button>
+            <button id="btn-qe-download-zip" class="btn btn-primary" type="button" ${selectedItems.length === 0 ? 'disabled' : ''}>
+              Download ZIP (${selectedItems.length} Set${selectedItems.length === 1 ? '' : 's'} • ${totalJpgs} JPGs)
+            </button>
+          </div>
+        </div>
+      `}
+    `);
+
+    document.getElementById('btn-close-modal')?.addEventListener('click', closeModal);
+    document.getElementById('btn-qe-preset-approved')?.addEventListener('click', () => {
+      selectedIds.clear();
+      approvedSetIds.forEach((id) => selectedIds.add(id));
+      renderModal();
+    });
+    document.getElementById('btn-qe-preset-ready')?.addEventListener('click', () => {
+      selectedIds.clear();
+      readySetIds.forEach((id) => selectedIds.add(id));
+      renderModal();
+    });
+    document.getElementById('btn-qe-preset-all')?.addEventListener('click', () => {
+      exportable.forEach((x) => selectedIds.add(x.set.setId));
+      renderModal();
+    });
+    modalPanel.querySelectorAll('[data-qe-set]').forEach((chk) => {
+      chk.addEventListener('change', () => {
+        if (chk.checked) selectedIds.add(chk.dataset.qeSet);
+        else selectedIds.delete(chk.dataset.qeSet);
+        renderModal();
+      });
+    });
+    document.getElementById('btn-qe-open-delivery')?.addEventListener('click', () => {
+      closeModal();
+      state.exportSubTab = 'delivery';
+      setActiveTab('devices-export');
+    });
+    document.getElementById('btn-qe-download-xlsx')?.addEventListener('click', async (e) => {
+      const targetSets = exportable.filter((x) => selectedIds.has(x.set.setId)).map((x) => x.set);
+      await quickExportSetsFiles(targetSets, { format: 'xlsx', buttonEl: e.currentTarget });
+    });
+    document.getElementById('btn-qe-download-zip')?.addEventListener('click', async (e) => {
+      const targetSets = exportable.filter((x) => selectedIds.has(x.set.setId)).map((x) => x.set);
+      await quickExportSetsFiles(targetSets, { format: 'zip', buttonEl: e.currentTarget });
+    });
+  };
+
+  renderModal();
 }
 
 async function openFullImagePreviewModal(set, img) {
@@ -1827,7 +2599,7 @@ function openAdminAccountModal() {
     <div class="section-header">
       <div>
         <h2 class="section-title">Admin Session Active</h2>
-        <p class="section-subtitle">Signed in as <strong class="mono">${esc(state.adminAuth?.email || ADMIN_EMAIL)}</strong> (${esc(state.adminAuth?.mode || 'server')})</p>
+        <p class="section-subtitle">Signed in as <strong class="mono">${esc(state.adminAuth?.email || ADMIN_EMAIL)}</strong> (${esc(state.adminAuth?.mode === 'server' ? 'Server session' : 'Workspace session')})</p>
       </div>
       <button id="btn-close-modal" class="btn btn-ghost btn-sm" type="button">Close</button>
     </div>
@@ -1875,7 +2647,7 @@ function openEmployeeAccountModal() {
     <div class="section-header">
       <div>
         <h2 class="section-title">Employee Workspace Account</h2>
-        <p class="section-subtitle"><strong class="mono">${esc(myEmail)}</strong> (${esc(state.adminAuth?.mode || 'workspace')})</p>
+        <p class="section-subtitle"><strong class="mono">${esc(myEmail)}</strong> (${esc(state.adminAuth?.mode === 'server' ? 'Server session' : 'Workspace session')})</p>
       </div>
       <button id="btn-close-modal" class="btn btn-ghost btn-sm" type="button">Close</button>
     </div>
@@ -2118,7 +2890,7 @@ async function openBatchCurateModal(setId, { autoAnalyze = true } = {}) {
     if (!state.geminiServerEnabled && (typeof navigator === 'undefined' || navigator.onLine)) {
       showToast('Gemini AI not configured on server — curating using local metadata & EXIF scores.', 'warn', 4000);
     } else if (typeof navigator !== 'undefined' && !navigator.onLine) {
-      showToast('Offline mode — curating using existing AI scores & EXIF/quality metrics.', 'info', 4000);
+      showToast('No active connection — curating using existing AI scores & EXIF/quality metrics.', 'info', 4000);
     } else if (pendingAiCount > 0) {
       openModal(`
         <div class="section-header" style="margin-bottom:10px;">
@@ -2661,6 +3433,7 @@ function renderAdminDashboardView() {
   const pendingSets = state.meta?.pendingQaUploadSetIds || [];
   const totalQueuedCount = pendingSessions.length + pendingSets.length;
   const sessions = state.meta?.sessionHistory || [];
+  const activeSession = state.meta?.activeSession || null;
 
   const metrics = computeQuotaMetrics({
     sets: state.sets,
@@ -2675,8 +3448,20 @@ function renderAdminDashboardView() {
   });
 
   const setMap = new Map(state.sets.map((s) => [s.setId, s]));
+  const imgMap = getImagesBySetMap();
+  const conMap = getConsentsBySetMap();
+
+  const qaSummaryBySetId = new Map();
+  let totalUnresolvedFlags = 0;
+  let approvedSetsCount = 0;
+  for (const s of state.sets) {
+    const summary = computeAdminSetQaSummary(s, imgMap.get(s.setId) || [], conMap.get(s.setId) || []);
+    qaSummaryBySetId.set(s.setId, summary);
+    totalUnresolvedFlags += summary.unresolvedFlaggedCount;
+    if (summary.setApproved) approvedSetsCount++;
+  }
+
   const activeImages = state.images.filter((i) => !isImageSuperseded(i) && !i.isTestFixture && setMap.has(i.setId));
-  const aiCheckedCount = activeImages.filter((i) => Boolean(i.aiAnalysis)).length;
   const aiFlaggedItems = activeImages.filter((i) => Boolean(i.aiAnalysis?.needsManualReview));
   const awaitingQaItems = activeImages.filter((i) => !isImageRejectedOrHeld(i) && i.qaStatus !== 'Internally Approved' && i.qcStatus !== 'Pass' && i.qcStatus !== 'Double-Reviewed');
   const secondReviewItems = activeImages.filter((i) => !getSecondReviewState(i).resolved);
@@ -2684,6 +3469,14 @@ function renderAdminDashboardView() {
   const uncheckedJpgItems = activeImages
     .filter((i) => !i.aiAnalysis && (i.exif?.format === 'JPEG' || supaConfigured))
     .map((img) => ({ set: setMap.get(img.setId), img }));
+
+  const cleanAwaitingItems = awaitingQaItems.filter((img) => {
+    const sum = qaSummaryBySetId.get(img.setId);
+    const unresolvedIds = new Set(
+      (sum?.unresolvedFlaggedItems || []).map((f) => f.item?.imageId || f.item?.image?.id).filter(Boolean)
+    );
+    return !unresolvedIds.has(img.id);
+  });
 
   const filterKey = state.qaQueueFilter || 'awaiting';
   let queueItems = awaitingQaItems;
@@ -2710,6 +3503,7 @@ function renderAdminDashboardView() {
     return true;
   });
 
+  const dashSubTab = state.adminDashSubTab || 'review';
   const topShortfalls = [...metrics.bucketRows]
     .sort((a, b) => b.remaining - a.remaining)
     .slice(0, 5);
@@ -2717,9 +3511,14 @@ function renderAdminDashboardView() {
   const progressPct = metrics.totalTarget > 0
     ? Math.min(100, Number(((metrics.totalImages / metrics.totalTarget) * 100).toFixed(2)))
     : 0;
-  const acceptText = metrics.pipeline.clientAcceptancePct !== null
-    ? `${metrics.pipeline.clientAcceptancePct}%`
-    : '—';
+  const storageQuota = getEffectiveStorageQuota();
+  const dashStorageCls = storageQuota.isFull ? 'is-blocked' : (storageQuota.isNearFull ? 'is-warn' : '');
+  const dashStorageBadge = storageQuota.isFull
+    ? 'badge-danger'
+    : (storageQuota.isNearFull ? 'badge-warn' : 'badge-pass');
+  const dashStorageLabel = storageQuota.isFull
+    ? 'Full — Uploads Stopped'
+    : (storageQuota.isNearFull ? `Nearly Full (${storageQuota.usedPct}%)` : `Healthy (${storageQuota.usedPct}%)`);
 
   viewRoot.innerHTML = `
     ${totalQueuedCount > 0 ? `
@@ -2728,337 +3527,435 @@ function renderAdminDashboardView() {
           <strong>Queued for upload (${pendingSets.length} Set(s), ${pendingSessions.length} session(s)):</strong>
           Originals remain safely in IndexedDB and auto-upload when connectivity is restored.
         </div>
-        <button id="btn-dash-retry-qa" class="btn btn-warn btn-sm" type="button">Retry Upload Now</button>
+        <button id="btn-dash-retry-qa" class="btn btn-warn btn-sm" type="button" ${storageQuota.isFull ? 'disabled' : ''}>${storageQuota.isFull ? 'Storage Full' : 'Retry Upload Now'}</button>
       </section>
     ` : ''}
 
-    <section class="card" aria-label="Admin Cloud Image Gallery">
+    <section class="card" aria-label="Admin QA Console Overview">
       <div class="section-header">
         <div>
-          <h2 class="section-title">Admin Cloud Image Gallery (${galleryImages.length} Photo(s))</h2>
-          <p class="section-subtitle">Signed in as <strong class="mono">${esc(state.adminAuth?.email || 'Admin')}</strong> • Tap any photo for full resolution, EXIF &amp; QA actions</p>
-        </div>
-        <div class="row-gap">
-          <select id="sel-admin-gallery-set" class="select select-sm" style="width:auto; min-width:150px;">
-            <option value="all" ${gallerySetFilter === 'all' ? 'selected' : ''}>All Sets (${state.sets.length})</option>
-            ${state.sets.map((s) => `<option value="${esc(s.setId)}" ${gallerySetFilter === s.setId ? 'selected' : ''}>${esc(computeSetFolderName(s))}</option>`).join('')}
-          </select>
-          <button id="btn-admin-auto-curate" class="btn btn-pass btn-sm" type="button" ${galleryImages.length === 0 || state.aiBusy ? 'disabled' : ''}>${state.aiBusy ? 'AI Working…' : 'Auto-Curate Batch'}</button>
-          <button id="btn-admin-refresh-cloud" class="btn btn-primary btn-sm" type="button" ${supaConfigured ? '' : 'disabled'}>Refresh Cloud Uploads</button>
-          <button id="btn-admin-push-qa" class="btn btn-secondary btn-sm" type="button" ${supaConfigured ? '' : 'disabled'}>Push QA Decisions</button>
-        </div>
-      </div>
-
-      ${galleryImages.length === 0 ? `
-        <div class="empty-state" style="padding:20px 12px;">
-          <p style="margin:0; font-weight:600;">No uploaded phone images found yet</p>
-          <p style="margin:4px 0 0; font-size:0.8rem;">Click <strong>Refresh Cloud Uploads</strong> to pull remote sets and photos from Supabase.</p>
-        </div>
-      ` : `
-        <div class="admin-gallery-grid">
-          ${galleryImages.map((img) => {
-            const set = setMap.get(img.setId);
-            const sub = ledgerBySetId.get(img.setId);
-            const folder = set ? computeSetFolderName(set) : img.setId;
-            const thumb = state.thumbnails.get(img.id);
-            const dispName = img.deliveryFileName || img.originalFileName || img.id;
-            const imgSub = img.uploadedByEmail || img.uploadedByName || sub?.submitterEmail || sub?.submitterName || 'Unassigned';
-            const imgDev = img.exif?.model ? `${img.captureDeviceId || set?.deviceId || 'D01'} (${img.exif.model})` : (sub?.deviceName || set?.deviceId || 'Unknown');
-            return `
-              <article class="admin-photo-tile">
-                <button type="button" class="admin-photo-preview-btn" data-cloud-thumb-slot="${esc(img.id)}" data-admin-lightbox="${esc(img.id)}" data-admin-set-id="${esc(img.setId)}">
-                  ${thumb ? `<img src="${thumb}" alt="${esc(dispName)}">` : thumbPlaceholderHtml(img)}
-                  <div class="photo-ai-overlay" data-ai-card-overlay="${esc(img.id)}" hidden>
-                    <span class="spinner spinner-sm" aria-hidden="true"></span>
-                    <span>AI Checking…</span>
-                  </div>
-                </button>
-                <div class="mono" style="font-size:0.75rem; font-weight:700; word-break:break-all;">${esc(folder)} / ${esc(dispName)}</div>
-                <div style="font-size:0.72rem; color:var(--ink-secondary); word-break:break-word;">
-                  By <strong>${esc(imgSub)}</strong> • <span class="mono">${esc(imgDev)}</span>
-                </div>
-                <div class="row-gap" style="gap:4px;">
-                  <span class="badge ${img.qaStatus === 'Internally Approved' ? 'badge-pass' : (isImageRejectedOrHeld(img) ? 'badge-danger' : 'badge-warn')}">${esc(img.qaStatus || 'Awaiting QA')}</span>
-                  <span class="badge badge-info">${esc(img.tf || '?')}_${esc(img.imageType || 'Untagged')}</span>
-                  ${img.exif?.status === 'OK' ? '<span class="badge badge-pass">EXIF OK</span>' : ''}
-                </div>
-                <div class="row-gap" style="gap:5px; margin-top:auto;">
-                  <button class="btn btn-secondary btn-sm" type="button" data-admin-lightbox="${esc(img.id)}" data-admin-set-id="${esc(img.setId)}">Preview</button>
-                  <button class="btn btn-pass btn-sm" type="button" data-admin-approve="${esc(img.id)}">Approve</button>
-                  <button class="btn btn-danger btn-sm" type="button" data-admin-reshoot="${esc(img.id)}">Reshoot</button>
-                  <button class="btn btn-primary btn-sm" type="button" data-dash-open-loupe="${esc(img.setId)}" data-dash-img-id="${esc(img.id)}">Loupe</button>
-                </div>
-              </article>
-            `;
-          }).join('')}
-        </div>
-      `}
-    </section>
-
-    <section class="card" aria-label="Submissions and Devices Used">
-      <div class="section-header">
-        <div>
-          <h2 class="section-title">Submissions &amp; Devices Used (${filteredSubmissions.length})</h2>
-          <p class="section-subtitle">Track each employee submission, workspace email, capture phone &amp; EXIF camera verification</p>
-        </div>
-        <div class="row-gap">
-          <select id="sel-sub-employee" class="select select-sm" style="width:auto; min-width:165px;">
-            <option value="all" ${empFilter === 'all' ? 'selected' : ''}>All Employees (${ledger.byEmployee.length})</option>
-            ${ledger.byEmployee.map((emp) => {
-              const key = (emp.email || emp.name || '').toLowerCase();
-              const label = emp.email ? `${emp.name} (${emp.email})` : emp.name;
-              return `<option value="${esc(key)}" ${empFilter === key ? 'selected' : ''}>${esc(label)} · ${emp.setCount}</option>`;
-            }).join('')}
-          </select>
-          <select id="sel-sub-device" class="select select-sm" style="width:auto; min-width:165px;">
-            <option value="all" ${devFilter === 'all' ? 'selected' : ''}>All Devices (${ledger.byDevice.length})</option>
-            ${ledger.byDevice.map((dev) => `<option value="${esc(dev.deviceId)}" ${devFilter === dev.deviceId ? 'selected' : ''}>${esc(dev.deviceId)} — ${esc(dev.deviceName)} · ${dev.setCount}</option>`).join('')}
-          </select>
-        </div>
-      </div>
-
-      ${ledger.byEmployee.length > 0 ? `
-        <div class="employee-summary-grid">
-          ${ledger.byEmployee.map((emp) => `
-            <div class="employee-chip-card">
-              <div style="font-weight:700; font-size:0.84rem;">${esc(emp.name)}</div>
-              <div class="mono" style="font-size:0.74rem; color:var(--ink-secondary); word-break:break-all;">${esc(emp.email || 'No email stamped')}</div>
-              <div style="font-size:0.75rem; color:var(--ink-secondary);">${emp.setCount} Set(s) (${emp.submittedCount} submitted) • ${emp.photoCount} photo(s)</div>
-              <div style="font-size:0.73rem; color:#0369A1; font-weight:600;">Devices: ${esc(emp.devicesUsed.join(', ') || 'None')}</div>
-            </div>
-          `).join('')}
-        </div>
-      ` : ''}
-
-      ${filteredSubmissions.length === 0 ? `
-        <div class="empty-state" style="padding:18px 12px;">
-          <p style="margin:0; font-weight:600;">No submissions match the selected filters</p>
-        </div>
-      ` : `
-        <div class="submission-ledger-list">
-          ${filteredSubmissions.slice(0, 25).map((sub) => {
-            const devLabel = sub.deviceName && sub.deviceName !== sub.deviceId
-              ? `${sub.deviceId} — ${sub.deviceName}`
-              : sub.deviceId;
-            return `
-              <div class="submission-ledger-row">
-                <div class="submission-ledger-main">
-                  <div class="row-gap" style="gap:6px; align-items:center;">
-                    <strong class="mono" style="font-size:0.86rem;">${esc(sub.folderName)}</strong>
-                    <span class="badge ${sub.submissionStatus === 'Submitted for QA' ? 'badge-pass' : (sub.submissionStatus === 'Queued for upload' ? 'badge-warn' : 'badge-info')}">${esc(sub.submissionStatus)}</span>
-                  </div>
-                  <div style="font-size:0.79rem; color:var(--ink-secondary); margin-top:4px;">
-                    Employee: <strong>${esc(sub.submitterName)}</strong>
-                    ${sub.submitterEmail ? `(<span class="mono">${esc(sub.submitterEmail)}</span>)` : ''}
-                    • ${sub.sharpCount} Sharp + ${sub.blurCount} Blur (${sub.photoCount} total)
-                    ${sub.submittedAt ? ` • ${esc(formatShortDate(sub.submittedAt))}` : ''}
-                  </div>
-                  <div class="row-gap" style="margin-top:6px; gap:6px;">
-                    <span class="device-pill">Device: ${esc(devLabel)}</span>
-                    ${sub.exifDevices.length > 0 ? `<span class="device-pill ${sub.deviceMismatch ? 'is-warn' : ''}">EXIF Camera: ${esc(sub.exifDevices.join(', '))}${sub.deviceMismatch ? ' (Check Match)' : ''}</span>` : ''}
-                    ${sub.clientPlatform ? `<span class="badge badge-info">${esc(sub.clientPlatform)}</span>` : ''}
-                  </div>
-                </div>
-                <div class="row-gap">
-                  <button class="btn btn-secondary btn-sm" type="button" data-open-submission-set="${esc(sub.setId)}">Open Set</button>
-                </div>
-              </div>
-            `;
-          }).join('')}
-        </div>
-      `}
-    </section>
-
-    <div class="card">
-      <div class="section-header">
-        <div>
-          <h2 class="section-title">ACES Operations &amp; QA Dashboard</h2>
+          <h2 class="section-title">Admin QA &amp; Export Console</h2>
           <p class="section-subtitle">
-            Campaign <span class="mono">${esc(campaign.batchLabel || 'Batch 1')}</span>
-            • Basis: <strong>${esc(metrics.approvalBasis)}</strong>
-            ${campaign.lastMergedAt ? `• Last synced ${esc(formatShortDate(campaign.lastMergedAt))}` : ''}
+            Signed in as <strong class="mono">${esc(state.adminAuth?.email || 'Admin')}</strong>
+            • ${metrics.totalSets} Set(s) • ${activeImages.length} active photo(s)
           </p>
         </div>
         <div class="row-gap">
-          <button id="btn-dash-sync-pull" class="btn btn-secondary btn-sm" type="button" ${supaConfigured ? '' : 'disabled'}>Pull Cloud QA</button>
-          <button id="btn-dash-open-quotas" class="btn btn-secondary btn-sm" type="button">Full Quotas</button>
+          <button id="btn-admin-refresh-cloud" class="btn btn-secondary btn-sm" type="button" ${supaConfigured ? '' : 'disabled'}>Refresh Cloud</button>
+          <button id="btn-admin-quick-export" class="btn btn-primary btn-sm" type="button" ${activeImages.length === 0 ? 'disabled' : ''}>Export Files</button>
+          <button id="btn-admin-push-qa" class="btn btn-secondary btn-sm" type="button" ${supaConfigured ? '' : 'disabled'}>Push QA</button>
+          <button id="btn-admin-auto-curate" class="btn btn-pass btn-sm" type="button" ${activeImages.length === 0 || state.aiBusy ? 'disabled' : ''}>${state.aiBusy ? 'AI Working…' : 'Auto-Curate'}</button>
         </div>
       </div>
 
-      <div class="dash-kpi-grid">
+      <div class="dash-kpi-grid" style="margin-bottom: 12px;">
+        <div class="dash-kpi-card">
+          <div class="dash-kpi-label">Awaiting QA</div>
+          <div class="dash-kpi-val">${awaitingQaItems.length}</div>
+          <div class="dash-kpi-sub">${secondReviewItems.length} 2nd-review</div>
+        </div>
+        <div class="dash-kpi-card">
+          <div class="dash-kpi-label">Flagged Images</div>
+          <div class="dash-kpi-val" style="color:${totalUnresolvedFlags > 0 ? 'var(--warn)' : 'var(--pass)'};">${totalUnresolvedFlags}</div>
+          <div class="dash-kpi-sub">${reshootOrHoldItems.length} reshoot/hold • ${aiFlaggedItems.length} AI flag</div>
+        </div>
+        <div class="dash-kpi-card">
+          <div class="dash-kpi-label">Approved Sets</div>
+          <div class="dash-kpi-val" style="color:var(--pass);">${approvedSetsCount} <span style="font-size:0.82rem; font-weight:600; color:var(--ink-muted);">/ ${state.sets.length}</span></div>
+          <div class="dash-kpi-sub">${metrics.pipeline.internallyApproved} approved photo(s)</div>
+        </div>
         <div class="dash-kpi-card">
           <div class="dash-kpi-label">Campaign Target</div>
-          <div class="dash-kpi-val">${metrics.totalImages.toLocaleString()} <span style="font-size:0.82rem; font-weight:600; color:var(--ink-muted);">/ ${metrics.totalTarget.toLocaleString()}</span></div>
-          <div class="progress-track"><div class="progress-fill ${progressPct >= 95 ? 'pass' : ''}" style="width:${Math.max(2, progressPct)}%"></div></div>
-          <div class="dash-kpi-sub">${progressPct}% complete across ${metrics.totalSets} Set(s)</div>
+          <div class="dash-kpi-val">${progressPct}%</div>
+          <div class="dash-kpi-sub">${metrics.totalImages.toLocaleString()} / ${metrics.totalTarget.toLocaleString()} target</div>
         </div>
+      </div>
 
-        <div class="dash-kpi-card">
-          <div class="dash-kpi-label">Daily Pace</div>
-          <div class="dash-kpi-val">${metrics.campaignPace.requiredDailyPace.toLocaleString()}<span style="font-size:0.78rem; font-weight:600; color:var(--ink-muted);">/day</span></div>
-          <div class="dash-kpi-sub">Baseline ${metrics.campaignPace.startingDailyPace.toLocaleString()}/day • ${metrics.campaignPace.remainingDays} day(s) left</div>
+      ${supaConfigured ? `
+        <div id="dash-storage-card" class="storage-card-box ${dashStorageCls}" style="margin-bottom:12px;">
+          <div class="row-between" style="gap:8px;">
+            <div style="min-width:0;">
+              <div class="row-gap" style="gap:6px; align-items:center;">
+                <strong style="font-size:0.84rem;">Cloud Storage</strong>
+                <span class="badge ${dashStorageBadge}">${esc(dashStorageLabel)}</span>
+              </div>
+              <div style="font-size:0.77rem; color:var(--ink-secondary); margin-top:2px;">
+                ${esc(formatBytes(storageQuota.effectiveUsedBytes))} / ${esc(formatBytes(storageQuota.limitBytes))} (${esc(formatBytes(storageQuota.remainingBeforeBlockBytes))} left before upload stop)
+              </div>
+            </div>
+            <div class="row-gap">
+              <button id="btn-admin-check-storage" class="btn btn-secondary btn-sm" type="button" ${state.storageCheckInFlight ? 'disabled' : ''}>${state.storageCheckInFlight ? 'Checking…' : 'Check Usage'}</button>
+              <button id="btn-admin-open-storage" class="btn btn-ghost btn-sm" type="button">Manage Storage</button>
+            </div>
+          </div>
+          <div class="storage-meter-track" aria-hidden="true">
+            <div class="storage-meter-fill ${dashStorageCls}" style="width:${Math.min(100, storageQuota.usedPct)}%;"></div>
+          </div>
         </div>
+      ` : ''}
 
-        <div class="dash-kpi-card">
-          <div class="dash-kpi-label">QA Review Queue</div>
-          <div class="dash-kpi-val">${metrics.pipeline.awaitingQa.toLocaleString()}</div>
-          <div class="dash-kpi-sub">${secondReviewItems.length} 2nd-review • ${metrics.pipeline.reshoot} reshoot/hold</div>
-        </div>
+      <div class="admin-subtab-bar" role="tablist">
+        <button type="button" class="subtab-btn ${dashSubTab === 'review' ? 'active' : ''}" data-dash-subtab="review">
+          Review &amp; Submissions (${filteredSubmissions.length})
+        </button>
+        <button type="button" class="subtab-btn ${dashSubTab === 'gallery' ? 'active' : ''}" data-dash-subtab="gallery">
+          Photo Gallery (${galleryImages.length})
+        </button>
+        <button type="button" class="subtab-btn ${dashSubTab === 'sessions' ? 'active' : ''}" data-dash-subtab="sessions">
+          Sessions &amp; Shortfalls (${sessions.length})
+        </button>
+      </div>
+    </section>
 
-        <div class="dash-kpi-card">
-          <div class="dash-kpi-label">Gemini AI Triage</div>
-          <div class="dash-kpi-val">${aiCheckedCount}<span style="font-size:0.82rem; font-weight:600; color:var(--ink-muted);"> / ${activeImages.length}</span></div>
-          <div class="dash-kpi-sub">
-            <span class="badge ${state.geminiServerEnabled ? 'badge-ai' : 'badge-warn'}">${state.geminiServerEnabled ? 'AI Ready' : 'Key Needed'}</span>
-            ${aiFlaggedItems.length > 0 ? `• ${aiFlaggedItems.length} flagged` : ''}
+    ${dashSubTab === 'gallery' ? `
+      <section class="card" aria-label="Admin Cloud Image Gallery">
+        <div class="section-header">
+          <div>
+            <h2 class="section-title">Admin Cloud Image Gallery (${galleryImages.length} Photo(s))</h2>
+            <p class="section-subtitle">Tap any photo for full resolution, or approve/request reshoot directly</p>
+          </div>
+          <div class="row-gap">
+            <select id="sel-admin-gallery-set" class="select select-sm" style="width:auto; min-width:150px;">
+              <option value="all" ${gallerySetFilter === 'all' ? 'selected' : ''}>All Sets (${state.sets.length})</option>
+              ${state.sets.map((s) => `<option value="${esc(s.setId)}" ${gallerySetFilter === s.setId ? 'selected' : ''}>${esc(computeSetFolderName(s))}</option>`).join('')}
+            </select>
+            ${gallerySetFilter !== 'all' ? `<button id="btn-gallery-export-set" class="btn btn-primary btn-sm" type="button">Export Set ZIP</button>` : ''}
           </div>
         </div>
 
-        <div class="dash-kpi-card">
-          <div class="dash-kpi-label">Client Acceptance</div>
-          <div class="dash-kpi-val">${acceptText}</div>
-          <div class="dash-kpi-sub">Target ≥98% • ${metrics.pipeline.internallyApproved} internally approved</div>
-        </div>
-
-        <div class="dash-kpi-card">
-          <div class="dash-kpi-label">Sessions &amp; Cloud</div>
-          <div class="dash-kpi-val">${uploadedSessionsCount}<span style="font-size:0.82rem; font-weight:600; color:var(--ink-muted);"> / ${sessions.length}</span></div>
-          <div class="dash-kpi-sub">${supaConfigured ? (state.supabaseTestResult?.status || 'Supabase Linked') : 'Configure Supabase'}</div>
-        </div>
-      </div>
-    </div>
-
-    <div class="card">
-      <div class="section-header">
-        <div>
-          <h2 class="section-title">QA Review Queue (${queueItems.length})</h2>
-          <p class="section-subtitle">Uploaded Set photos awaiting human QA or flagged by Gemini Vision</p>
-        </div>
-        <div class="row-gap">
-          <button id="btn-dash-auto-curate" class="btn btn-secondary btn-sm" type="button" ${state.sets.length === 0 || state.aiBusy ? 'disabled' : ''}>
-            Auto-Curate Batch
-          </button>
-          <button id="btn-dash-ai-batch" class="btn btn-primary btn-sm" type="button" ${uncheckedJpgItems.length === 0 || state.aiBusy ? 'disabled' : ''}>
-            ${state.aiBusy ? 'AI Checking…' : `AI Check Unchecked (${Math.min(12, uncheckedJpgItems.length)})`}
-          </button>
-        </div>
-      </div>
-
-      <div class="filter-row" style="margin-bottom: 10px;">
-        ${[
-          ['awaiting', `Awaiting QA (${awaitingQaItems.length})`],
-          ['ai-flagged', `AI Flagged (${aiFlaggedItems.length})`],
-          ['second', `2nd Review (${secondReviewItems.length})`],
-          ['reshoot', `Reshoot / Hold (${reshootOrHoldItems.length})`]
-        ].map(([k, lbl]) => `
-          <button class="pill-btn ${filterKey === k ? 'active' : ''}" type="button" data-dash-qa-filter="${k}">${esc(lbl)}</button>
-        `).join('')}
-      </div>
-
-      ${queueItems.length === 0 ? `
-        <div class="empty-state" style="padding: 20px 12px;">
-          <p style="margin:0; font-weight:600;">No photos in this QA queue</p>
-          <p style="margin:4px 0 0; font-size:0.8rem;">Click <strong>Pull Cloud QA</strong> above to load latest submissions.</p>
-        </div>
-      ` : `
-        <div class="qa-queue-list">
-          ${queueItems.slice(0, 15).map((img) => {
-            const set = setMap.get(img.setId);
-            const folder = computeSetFolderName(set);
-            const thumb = state.thumbnails.get(img.id);
-            const ai = img.aiAnalysis;
-            return `
-              <div class="qa-queue-row">
-                <div class="qa-queue-row-main">
-                  <div class="qa-queue-thumb" data-cloud-thumb-slot="${esc(img.id)}" data-admin-lightbox="${esc(img.id)}" data-admin-set-id="${esc(img.setId)}" style="cursor:pointer;">
-                    ${thumb ? `<img class="qa-queue-thumb" src="${thumb}" alt="${esc(img.originalFileName)}">` : thumbPlaceholderHtml(img)}
-                  </div>
-                  <div style="min-width:0;">
-                    <div class="mono" style="font-weight:700; font-size:0.84rem; word-break:break-all;">${esc(folder)} / ${esc(img.deliveryFileName || img.originalFileName)}</div>
-                    <div class="row-gap" style="margin-top:4px;">
-                      <span class="badge badge-info">${esc(img.tf || '?')}_${esc(img.imageType || 'Untagged')}</span>
-                      <span class="badge ${img.qaStatus === 'Internally Approved' ? 'badge-pass' : (isImageRejectedOrHeld(img) ? 'badge-danger' : 'badge-warn')}">${esc(img.qaStatus || 'Awaiting QA')}</span>
-                      ${ai ? `<span class="badge ${ai.needsManualReview ? 'badge-warn' : 'badge-ai'}">AI ${Math.round((Number(ai.confidence) || 0.75) * 100)}%${ai.needsManualReview ? ' · Flag' : ''}</span>` : ''}
+        ${galleryImages.length === 0 ? `
+          <div class="empty-state" style="padding:20px 12px;">
+            <p style="margin:0; font-weight:600;">No uploaded phone images found yet</p>
+            <p style="margin:4px 0 0; font-size:0.8rem;">Click <strong>Refresh Cloud</strong> above to pull remote sets and photos.</p>
+          </div>
+        ` : `
+          <div class="admin-gallery-grid">
+            ${galleryImages.map((img) => {
+              const set = setMap.get(img.setId);
+              const sub = ledgerBySetId.get(img.setId);
+              const folder = set ? computeSetFolderName(set) : img.setId;
+              const thumb = state.thumbnails.get(img.id);
+              const dispName = img.deliveryFileName || img.originalFileName || img.id;
+              const imgSub = img.uploadedByEmail || img.uploadedByName || sub?.submitterEmail || sub?.submitterName || 'Unassigned';
+              const imgDev = img.exif?.model ? `${img.captureDeviceId || set?.deviceId || 'D01'} (${img.exif.model})` : (sub?.deviceName || set?.deviceId || 'Unknown');
+              return `
+                <article class="admin-photo-tile">
+                  <button type="button" class="admin-photo-preview-btn" data-cloud-thumb-slot="${esc(img.id)}" data-admin-lightbox="${esc(img.id)}" data-admin-set-id="${esc(img.setId)}">
+                    ${thumb ? `<img src="${thumb}" alt="${esc(dispName)}">` : thumbPlaceholderHtml(img)}
+                    <div class="photo-ai-overlay" data-ai-card-overlay="${esc(img.id)}" hidden>
+                      <span class="spinner spinner-sm" aria-hidden="true"></span>
+                      <span>AI Checking…</span>
                     </div>
+                  </button>
+                  <div class="mono" style="font-size:0.75rem; font-weight:700; word-break:break-all;">${esc(folder)} / ${esc(dispName)}</div>
+                  <div style="font-size:0.72rem; color:var(--ink-secondary); word-break:break-word;">
+                    By <strong>${esc(imgSub)}</strong> • <span class="mono">${esc(imgDev)}</span>
+                  </div>
+                  <div class="row-gap" style="gap:4px;">
+                    <span class="badge ${img.qaStatus === 'Internally Approved' ? 'badge-pass' : (isImageRejectedOrHeld(img) ? 'badge-danger' : 'badge-warn')}">${esc(img.qaStatus || 'Awaiting QA')}</span>
+                    <span class="badge badge-info">${esc(img.tf || '?')}_${esc(img.imageType || 'Untagged')}</span>
+                    ${img.exif?.status === 'OK' ? '<span class="badge badge-pass">EXIF OK</span>' : ''}
+                  </div>
+                  <div class="row-gap" style="gap:5px; margin-top:auto;">
+                    <button class="btn btn-secondary btn-sm" type="button" data-admin-lightbox="${esc(img.id)}" data-admin-set-id="${esc(img.setId)}">Preview</button>
+                    <button class="btn btn-pass btn-sm" type="button" data-admin-approve="${esc(img.id)}">Approve</button>
+                    <button class="btn btn-danger btn-sm" type="button" data-admin-reshoot="${esc(img.id)}">Reshoot</button>
+                    <button class="btn btn-primary btn-sm" type="button" data-dash-open-loupe="${esc(img.setId)}" data-dash-img-id="${esc(img.id)}">Loupe</button>
+                  </div>
+                </article>
+              `;
+            }).join('')}
+          </div>
+        `}
+      </section>
+    ` : (dashSubTab === 'sessions' ? `
+      ${activeSession ? `
+        <section class="card" aria-label="Active Capture Session">
+          <div class="section-header" style="margin-bottom:0;">
+            <div>
+              <h2 class="section-title">Active Session Running</h2>
+              <p class="section-subtitle">${esc(activeSession.collectorId)} • ${esc(activeSession.deviceLabel || getDeviceDisplayLabel(activeSession.deviceId))} • ${(activeSession.setIds || []).length} Set(s)</p>
+            </div>
+            <button id="btn-dash-end-active-session" class="btn btn-danger btn-sm" type="button">End / Discard Session</button>
+          </div>
+        </section>
+      ` : ''}
+
+      <div class="card">
+        <div class="section-header">
+          <div>
+            <h2 class="section-title">Recent Collection Sessions (${uploadedSessionsCount} / ${sessions.length} Synced)</h2>
+            <p class="section-subtitle">Auto-submitted to Supabase when ending a session (or closed cleanly without empty sets)</p>
+          </div>
+          <button id="btn-dash-open-quotas" class="btn btn-secondary btn-sm" type="button">Full Quotas</button>
+        </div>
+
+        ${sessions.length === 0 ? `
+          <div class="empty-state" style="padding: 18px 12px;">
+            <p style="margin:0; font-weight:600;">No closed sessions yet</p>
+          </div>
+        ` : `
+          <div class="stack-sm">
+            ${sessions.slice(0, 8).map((s) => `
+              <div class="session-history-row">
+                <div>
+                  <div style="font-weight:700; font-size:0.86rem;">
+                    ${esc(s.collectorId)}${s.collectorEmail ? ` (<span class="mono">${esc(s.collectorEmail)}</span>)` : ''} • <span class="mono">${esc(s.deviceLabel || getDeviceDisplayLabel(s.deviceId))}</span> • ${esc(BUCKET_MAP[s.collectionBucket]?.label || s.collectionBucket)}
+                  </div>
+                  <div style="font-size:0.76rem; color:var(--ink-secondary); margin-top:2px;">
+                    ${Number(s.setCount) || 0} Set(s) • ${Number(s.imageCount) || 0} Photo(s) • Ended ${esc(formatShortDate(s.endedAt || s.startedAt))}${s.clientDevice ? ` • ${esc(s.clientDevice)}` : ''}
                   </div>
                 </div>
                 <div class="row-gap">
-                  <button class="btn btn-secondary btn-sm" type="button" data-admin-lightbox="${esc(img.id)}" data-admin-set-id="${esc(img.setId)}">Preview</button>
-                  <button class="btn btn-primary btn-sm" type="button" data-dash-open-loupe="${esc(img.setId)}" data-dash-img-id="${esc(img.id)}">Open in Split Loupe</button>
+                  <span class="badge ${s.uploadedForQa ? 'badge-pass' : (s.uploadStatus === 'Retry Needed' ? 'badge-danger' : 'badge-warn')}">
+                    ${esc(s.uploadedForQa ? 'Uploaded for QA' : (s.uploadStatus || 'Local Only'))}
+                  </span>
+                  ${!s.uploadedForQa ? `<button class="btn btn-secondary btn-sm" type="button" data-dash-upload-session="${esc(s.id)}">Upload Now</button>` : ''}
                 </div>
+              </div>
+            `).join('')}
+          </div>
+        `}
+      </div>
+
+      <div class="card">
+        <div class="section-header">
+          <div>
+            <h2 class="section-title">Top Shortfall Buckets</h2>
+            <p class="section-subtitle">Daily Pace required: ${metrics.campaignPace.requiredDailyPace.toLocaleString()}/day • Client Acceptance: ${metrics.pipeline.clientAcceptancePct !== null ? `${metrics.pipeline.clientAcceptancePct}%` : '—'}</p>
+          </div>
+        </div>
+
+        <div class="stack-sm">
+          ${topShortfalls.map((b) => {
+            const target = Number(b.targetImages) || 0;
+            const count = Number(b.count) || 0;
+            const remaining = Number(b.remaining) || 0;
+            const pct = target > 0 ? Math.min(100, Number(((count / target) * 100).toFixed(1))) : 0;
+            return `
+              <div style="padding:10px 12px; border:1px solid var(--border); border-radius:10px; background:var(--surface-subtle);">
+                <div class="row-between" style="margin-bottom:5px;">
+                  <div>
+                    <strong style="font-size:0.86rem;">${esc(b.label)}</strong>
+                    <div style="font-size:0.76rem; color:var(--ink-secondary);">${count.toLocaleString()} / ${target.toLocaleString()} (${remaining.toLocaleString()} left)</div>
+                  </div>
+                  <button class="btn btn-secondary btn-sm" type="button" data-dash-start-bucket="${esc(b.code)}">Create Set</button>
+                </div>
+                <div class="progress-track"><div class="progress-fill" style="width:${Math.max(1, pct)}%"></div></div>
               </div>
             `;
           }).join('')}
         </div>
-      `}
-    </div>
-
-    <div class="card">
-      <div class="section-header">
-        <div>
-          <h2 class="section-title">Recent Collection Sessions</h2>
-          <p class="section-subtitle">Auto-submitted to Supabase when ending a session (or queued offline)</p>
-        </div>
       </div>
-
-      ${sessions.length === 0 ? `
-        <div class="empty-state" style="padding: 18px 12px;">
-          <p style="margin:0; font-weight:600;">No closed sessions yet</p>
+    ` : `
+      ${(() => {
+        const pendingSubSetIds = filteredSubmissions
+          .filter((sub) => {
+            const targetSet = setMap.get(sub.setId);
+            const q = qaSummaryBySetId.get(sub.setId);
+            return targetSet && !targetSet.isDraft && q && q.pendingCount > 0;
+          })
+          .map((sub) => sub.setId);
+        const selectedDashSets = filteredSubmissions
+          .filter((sub) => state.selectedQaSetIds.has(sub.setId))
+          .map((sub) => setMap.get(sub.setId))
+          .filter((s) => s && !s.isDraft);
+        const dashBatchPlan = planBatchSetApproval(selectedDashSets, state.images, {
+          includeFlagged: true,
+          includeReshoot: false
+        });
+        return `
+      <section class="card" aria-label="Submissions and Devices Used">
+        <div class="section-header">
+          <div>
+            <h2 class="section-title">Submissions &amp; Devices Used (${filteredSubmissions.length})</h2>
+            <p class="section-subtitle">Manage flagged photos, batch-approve Sets in 1 click, and export raw files per Set</p>
+          </div>
+          <div class="row-gap">
+            <select id="sel-sub-employee" class="select select-sm" style="width:auto; min-width:165px;">
+              <option value="all" ${empFilter === 'all' ? 'selected' : ''}>All Employees (${ledger.byEmployee.length})</option>
+              ${ledger.byEmployee.map((emp) => {
+                const key = (emp.email || emp.name || '').toLowerCase();
+                const label = emp.email ? `${emp.name} (${emp.email})` : emp.name;
+                return `<option value="${esc(key)}" ${empFilter === key ? 'selected' : ''}>${esc(label)} · ${emp.setCount}</option>`;
+              }).join('')}
+            </select>
+            <select id="sel-sub-device" class="select select-sm" style="width:auto; min-width:165px;">
+              <option value="all" ${devFilter === 'all' ? 'selected' : ''}>All Devices (${ledger.byDevice.length})</option>
+              ${ledger.byDevice.map((dev) => `<option value="${esc(dev.deviceId)}" ${devFilter === dev.deviceId ? 'selected' : ''}>${esc(dev.deviceId)} — ${esc(dev.deviceName)} · ${dev.setCount}</option>`).join('')}
+            </select>
+          </div>
         </div>
-      ` : `
-        <div class="stack-sm">
-          ${sessions.slice(0, 8).map((s) => `
-            <div class="session-history-row">
-              <div>
-                <div style="font-weight:700; font-size:0.86rem;">
-                  ${esc(s.collectorId)}${s.collectorEmail ? ` (<span class="mono">${esc(s.collectorEmail)}</span>)` : ''} • <span class="mono">${esc(s.deviceLabel || getDeviceDisplayLabel(s.deviceId))}</span> • ${esc(BUCKET_MAP[s.collectionBucket]?.label || s.collectionBucket)}
-                </div>
-                <div style="font-size:0.76rem; color:var(--ink-secondary); margin-top:2px;">
-                  ${Number(s.setCount) || 0} Set(s) • ${Number(s.imageCount) || 0} Photo(s) • Ended ${esc(formatShortDate(s.endedAt || s.startedAt))}${s.clientDevice ? ` • ${esc(s.clientDevice)}` : ''}
-                </div>
+
+        ${ledger.byEmployee.length > 0 ? `
+          <div class="employee-summary-grid">
+            ${ledger.byEmployee.map((emp) => `
+              <div class="employee-chip-card">
+                <div style="font-weight:700; font-size:0.84rem;">${esc(emp.name)}</div>
+                <div class="mono" style="font-size:0.74rem; color:var(--ink-secondary); word-break:break-all;">${esc(emp.email || 'No email stamped')}</div>
+                <div style="font-size:0.75rem; color:var(--ink-secondary);">${emp.setCount} Set(s) (${emp.submittedCount} submitted) • ${emp.photoCount} photo(s)</div>
+                <div style="font-size:0.73rem; color:#0369A1; font-weight:600;">Devices: ${esc(emp.devicesUsed.join(', ') || 'None')}</div>
               </div>
-              <div class="row-gap">
-                <span class="badge ${s.uploadedForQa ? 'badge-pass' : (s.uploadStatus === 'Retry Needed' ? 'badge-danger' : 'badge-warn')}">
-                  ${esc(s.uploadedForQa ? 'Uploaded for QA' : (s.uploadStatus || 'Local Only'))}
-                </span>
-                ${!s.uploadedForQa ? `<button class="btn btn-secondary btn-sm" type="button" data-dash-upload-session="${esc(s.id)}">Upload Now</button>` : ''}
-              </div>
+            `).join('')}
+          </div>
+        ` : ''}
+
+        ${filteredSubmissions.length > 0 ? `
+          <div class="batch-action-bar" style="margin-bottom: 10px;" aria-label="Dashboard Batch Set Approval Toolbar">
+            <div class="row-gap" style="gap:6px;">
+              <strong style="font-size:0.8rem;">${selectedDashSets.length} Set(s) selected</strong>
+              <button id="btn-batch-select-pending-sets" class="btn btn-ghost btn-sm" type="button" ${pendingSubSetIds.length === 0 ? 'disabled' : ''}>Select All Pending (${pendingSubSetIds.length})</button>
+              <button id="btn-batch-clear-sets" class="btn btn-ghost btn-sm" type="button" ${state.selectedQaSetIds.size === 0 ? 'disabled' : ''}>Clear</button>
             </div>
+            <div class="row-gap">
+              <button id="btn-batch-approve-sets" class="btn btn-pass btn-sm" type="button" ${dashBatchPlan.totalToApprove === 0 ? 'disabled' : ''}>Batch Approve Selected (${dashBatchPlan.totalToApprove} photos)</button>
+              <button id="btn-batch-export-sets" class="btn btn-primary btn-sm" type="button" ${selectedDashSets.length === 0 ? 'disabled' : ''}>Batch Export (.zip) (${selectedDashSets.length})</button>
+            </div>
+          </div>
+        ` : ''}
+
+        ${filteredSubmissions.length === 0 ? `
+          <div class="empty-state" style="padding:18px 12px;">
+            <p style="margin:0; font-weight:600;">No submissions match the selected filters</p>
+          </div>
+        ` : `
+          <div class="submission-ledger-list">
+            ${filteredSubmissions.slice(0, 25).map((sub) => {
+              const targetSet = setMap.get(sub.setId);
+              const devLabel = sub.deviceName && sub.deviceName !== sub.deviceId
+                ? `${sub.deviceId} — ${sub.deviceName}`
+                : sub.deviceId;
+              const qaSum = qaSummaryBySetId.get(sub.setId) || {
+                totalPhotos: sub.photoCount,
+                approvedCount: sub.approvedCount,
+                unresolvedFlaggedCount: 0,
+                blockingFlagCount: 0,
+                pendingCount: 0,
+                exportableCount: 0,
+                setApproved: false,
+                stage: 'empty',
+                stageLabel: 'Awaiting Photos'
+              };
+              const stageBadgeClass = qaSum.setApproved
+                ? 'badge-pass'
+                : (qaSum.stage === 'ready-approve'
+                    ? 'badge-info'
+                    : (qaSum.stage === 'reshoot' ? 'badge-danger' : 'badge-warn'));
+              return `
+                <div class="submission-ledger-row">
+                  <div class="submission-ledger-main">
+                    <div class="row-gap" style="gap:6px; align-items:center;">
+                      ${!targetSet?.isDraft ? `
+                        <label class="set-select-label" aria-label="Select ${esc(sub.setId)}">
+                          <input type="checkbox" data-select-qa-set="${esc(sub.setId)}" ${state.selectedQaSetIds.has(sub.setId) ? 'checked' : ''}>
+                        </label>
+                      ` : ''}
+                      <strong class="mono" style="font-size:0.86rem;">${esc(sub.folderName)}</strong>
+                      <span class="badge ${stageBadgeClass}">${esc(qaSum.stageLabel)}</span>
+                      <span class="badge ${sub.submissionStatus === 'Submitted for QA' ? 'badge-pass' : 'badge-neutral'}">${esc(sub.submissionStatus)}</span>
+                    </div>
+                    <div style="font-size:0.79rem; color:var(--ink-secondary); margin-top:4px;">
+                      Employee: <strong>${esc(sub.submitterName)}</strong>
+                      ${sub.submitterEmail ? `(<span class="mono">${esc(sub.submitterEmail)}</span>)` : ''}
+                      • ${sub.sharpCount} Sharp + ${sub.blurCount} Blur • QA ${qaSum.approvedCount}/${qaSum.totalPhotos} approved
+                      ${qaSum.unresolvedFlaggedCount > 0 ? ` • <strong style="color:var(--warn);">${qaSum.unresolvedFlaggedCount} flagged</strong>` : ''}
+                      ${sub.submittedAt ? ` • ${esc(formatShortDate(sub.submittedAt))}` : ''}
+                    </div>
+                    <div class="row-gap" style="margin-top:6px; gap:6px;">
+                      <span class="device-pill">Device: ${esc(devLabel)}</span>
+                      ${sub.exifDevices.length > 0 ? `<span class="device-pill ${sub.deviceMismatch ? 'is-warn' : ''}">EXIF Camera: ${esc(sub.exifDevices.join(', '))}${sub.deviceMismatch ? ' (Check Match)' : ''}</span>` : ''}
+                      ${sub.clientPlatform ? `<span class="badge badge-info">${esc(sub.clientPlatform)}</span>` : ''}
+                    </div>
+                  </div>
+                  <div class="row-gap">
+                    ${qaSum.pendingCount > 0 && !targetSet?.isDraft ? `<button class="btn btn-pass btn-sm" type="button" data-quick-approve-set="${esc(sub.setId)}">Approve Set ✓ (${qaSum.pendingCount})</button>` : ''}
+                    ${qaSum.exportableCount > 0 ? `<button class="btn btn-primary btn-sm" type="button" data-quick-export-set="${esc(sub.setId)}">Export ZIP</button>` : ''}
+                    <button class="btn btn-secondary btn-sm" type="button" data-open-submission-set="${esc(sub.setId)}">Manage &amp; QA</button>
+                  </div>
+                </div>
+              `;
+            }).join('')}
+          </div>
+        `}
+      </section>
+        `;
+      })()}
+
+      <div class="card">
+        <div class="section-header">
+          <div>
+            <h2 class="section-title">QA Review Queue (${queueItems.length})</h2>
+            <p class="section-subtitle">Approve, request reshoot, or manage flagged photos in 1 click</p>
+          </div>
+          <div class="row-gap">
+            ${filterKey === 'awaiting' && cleanAwaitingItems.length > 0 ? `
+              <button id="btn-dash-approve-clean" class="btn btn-pass btn-sm" type="button">Approve Clean (${cleanAwaitingItems.length})</button>
+            ` : ''}
+            <button id="btn-dash-ai-batch" class="btn btn-secondary btn-sm" type="button" ${uncheckedJpgItems.length === 0 || state.aiBusy ? 'disabled' : ''}>
+              ${state.aiBusy ? 'AI Checking…' : `AI Check (${Math.min(12, uncheckedJpgItems.length)})`}
+            </button>
+          </div>
+        </div>
+
+        <div class="filter-row" style="margin-bottom: 10px;">
+          ${[
+            ['awaiting', `Awaiting QA (${awaitingQaItems.length})`],
+            ['ai-flagged', `AI Flagged (${aiFlaggedItems.length})`],
+            ['second', `2nd Review (${secondReviewItems.length})`],
+            ['reshoot', `Reshoot / Hold (${reshootOrHoldItems.length})`]
+          ].map(([k, lbl]) => `
+            <button class="pill-btn ${filterKey === k ? 'active' : ''}" type="button" data-dash-qa-filter="${k}">${esc(lbl)}</button>
           `).join('')}
         </div>
-      `}
-    </div>
 
-    <div class="card">
-      <div class="section-header">
-        <div>
-          <h2 class="section-title">Top Shortfall Buckets</h2>
-          <p class="section-subtitle">Prioritize these categories across the 28,000-image plan</p>
-        </div>
-      </div>
-
-      <div class="stack-sm">
-        ${topShortfalls.map((b) => {
-          const target = Number(b.targetImages) || 0;
-          const count = Number(b.count) || 0;
-          const remaining = Number(b.remaining) || 0;
-          const pct = target > 0 ? Math.min(100, Number(((count / target) * 100).toFixed(1))) : 0;
-          return `
-            <div style="padding:10px 12px; border:1px solid var(--border); border-radius:10px; background:var(--surface-subtle);">
-              <div class="row-between" style="margin-bottom:5px;">
-                <div>
-                  <strong style="font-size:0.86rem;">${esc(b.label)}</strong>
-                  <div style="font-size:0.76rem; color:var(--ink-secondary);">${count.toLocaleString()} / ${target.toLocaleString()} (${remaining.toLocaleString()} left)</div>
+        ${queueItems.length === 0 ? `
+          <div class="empty-state" style="padding: 20px 12px;">
+            <p style="margin:0; font-weight:600;">No photos in this QA queue</p>
+            <p style="margin:4px 0 0; font-size:0.8rem;">All clean photos handled — switch filter or Export approved Sets above.</p>
+          </div>
+        ` : `
+          <div class="qa-queue-list">
+            ${queueItems.slice(0, 15).map((img) => {
+              const set = setMap.get(img.setId);
+              const folder = computeSetFolderName(set);
+              const thumb = state.thumbnails.get(img.id);
+              const ai = img.aiAnalysis;
+              return `
+                <div class="qa-queue-row">
+                  <div class="qa-queue-row-main">
+                    <div class="qa-queue-thumb" data-cloud-thumb-slot="${esc(img.id)}" data-admin-lightbox="${esc(img.id)}" data-admin-set-id="${esc(img.setId)}" style="cursor:pointer;">
+                      ${thumb ? `<img class="qa-queue-thumb" src="${thumb}" alt="${esc(img.originalFileName)}">` : thumbPlaceholderHtml(img)}
+                    </div>
+                    <div style="min-width:0;">
+                      <div class="mono" style="font-weight:700; font-size:0.84rem; word-break:break-all;">${esc(folder)} / ${esc(img.deliveryFileName || img.originalFileName)}</div>
+                      <div class="row-gap" style="margin-top:4px;">
+                        <span class="badge badge-info">${esc(img.tf || '?')}_${esc(img.imageType || 'Untagged')}</span>
+                        <span class="badge ${img.qaStatus === 'Internally Approved' ? 'badge-pass' : (isImageRejectedOrHeld(img) ? 'badge-danger' : 'badge-warn')}">${esc(img.qaStatus || 'Awaiting QA')}</span>
+                        ${ai ? `<span class="badge ${ai.needsManualReview ? 'badge-warn' : 'badge-ai'}">AI ${Math.round((Number(ai.confidence) || 0.75) * 100)}%${ai.needsManualReview ? ' · Flag' : ''}</span>` : ''}
+                      </div>
+                    </div>
+                  </div>
+                  <div class="row-gap">
+                    ${img.qaStatus !== 'Internally Approved' ? `<button class="btn btn-pass btn-sm" type="button" data-admin-approve="${esc(img.id)}">Approve ✓</button>` : ''}
+                    <button class="btn btn-danger btn-sm" type="button" data-admin-reshoot="${esc(img.id)}">Reshoot</button>
+                    <button class="btn btn-secondary btn-sm" type="button" data-admin-lightbox="${esc(img.id)}" data-admin-set-id="${esc(img.setId)}">Preview</button>
+                    <button class="btn btn-secondary btn-sm" type="button" data-open-submission-set="${esc(img.setId)}">Manage Set</button>
+                  </div>
                 </div>
-                <button class="btn btn-secondary btn-sm" type="button" data-dash-start-bucket="${esc(b.code)}">Create Set</button>
-              </div>
-              <div class="progress-track"><div class="progress-fill" style="width:${Math.max(1, pct)}%"></div></div>
-            </div>
-          `;
-        }).join('')}
+              `;
+            }).join('')}
+          </div>
+        `}
       </div>
-    </div>
+    `)}
   `;
+
+  viewRoot.querySelectorAll('[data-dash-subtab]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      state.adminDashSubTab = btn.dataset.dashSubtab;
+      renderAdminDashboardView();
+    });
+  });
 
   document.getElementById('btn-dash-retry-qa')?.addEventListener('click', async (e) => {
     const restore = setButtonLoading(e.currentTarget, 'Retrying…');
@@ -3069,15 +3966,22 @@ function renderAdminDashboardView() {
       restore();
     }
   });
+  document.getElementById('btn-dash-end-active-session')?.addEventListener('click', openEndSessionModal);
   document.getElementById('btn-dash-open-quotas')?.addEventListener('click', () => setActiveTab('quotas'));
-  document.getElementById('btn-dash-sync-pull')?.addEventListener('click', async (e) => {
-    const restore = setButtonLoading(e.currentTarget, 'Pulling…');
+  document.getElementById('btn-admin-open-storage')?.addEventListener('click', () => {
+    state.exportSubTab = 'supabase';
+    setActiveTab('devices-export');
+  });
+  document.getElementById('btn-admin-check-storage')?.addEventListener('click', async (e) => {
+    const restore = setButtonLoading(e.currentTarget, 'Checking…');
     try {
-      await pullFromSupabaseAndHydrate({ silent: false });
+      await refreshSupabaseStorageStatus({ force: true, silent: false });
+      renderAdminDashboardView();
     } finally {
       restore();
     }
   });
+  document.getElementById('btn-admin-quick-export')?.addEventListener('click', () => openQuickExportModal());
   document.getElementById('btn-admin-refresh-cloud')?.addEventListener('click', async (e) => {
     const restore = setButtonLoading(e.currentTarget, 'Refreshing…');
     try {
@@ -3092,6 +3996,11 @@ function renderAdminDashboardView() {
     renderAdminDashboardView();
   });
 
+  document.getElementById('btn-gallery-export-set')?.addEventListener('click', async (e) => {
+    const s = setMap.get(state.adminGallerySetFilter);
+    if (s) await quickExportSetsFiles([s], { format: 'zip', label: s.setId, buttonEl: e.currentTarget });
+  });
+
   document.getElementById('sel-sub-employee')?.addEventListener('change', (e) => {
     state.adminSubmissionEmployeeFilter = e.target.value;
     renderAdminDashboardView();
@@ -3102,12 +4011,119 @@ function renderAdminDashboardView() {
     renderAdminDashboardView();
   });
 
+  viewRoot.querySelectorAll('[data-select-qa-set]').forEach((inp) => {
+    inp.addEventListener('change', () => {
+      const sid = inp.dataset.selectQaSet;
+      if (inp.checked) state.selectedQaSetIds.add(sid);
+      else state.selectedQaSetIds.delete(sid);
+      renderAdminDashboardView();
+    });
+  });
+
+  document.getElementById('btn-batch-select-pending-sets')?.addEventListener('click', () => {
+    for (const sub of filteredSubmissions) {
+      const targetSet = setMap.get(sub.setId);
+      const q = qaSummaryBySetId.get(sub.setId);
+      if (targetSet && !targetSet.isDraft && q && q.pendingCount > 0) {
+        state.selectedQaSetIds.add(sub.setId);
+      }
+    }
+    renderAdminDashboardView();
+  });
+
+  document.getElementById('btn-batch-clear-sets')?.addEventListener('click', () => {
+    state.selectedQaSetIds.clear();
+    renderAdminDashboardView();
+  });
+
+  document.getElementById('btn-batch-approve-sets')?.addEventListener('click', async (e) => {
+    const targetSets = filteredSubmissions
+      .filter((sub) => state.selectedQaSetIds.has(sub.setId))
+      .map((sub) => setMap.get(sub.setId))
+      .filter((s) => s && !s.isDraft);
+    if (targetSets.length === 0) return;
+    const plan = planBatchSetApproval(targetSets, state.images, { includeFlagged: true, includeReshoot: false });
+    const blockingSets = targetSets.filter((s) => {
+      const q = qaSummaryBySetId.get(s.setId);
+      return q && (q.blockingFlagCount > 0 || q.unresolvedFlaggedCount > 0);
+    }).length;
+    if (blockingSets > 0) {
+      const ok = confirm(
+        `${blockingSets} selected Set(s) contain flagged photos. Batch-approve all ${plan.totalToApprove} pending photo(s) across ${plan.targetSetIds.length} Set(s)?`
+      );
+      if (!ok) return;
+    }
+    await approveMultipleSets(targetSets, { includeFlagged: true, buttonEl: e.currentTarget });
+    renderAdminDashboardView();
+  });
+
+  document.getElementById('btn-batch-export-sets')?.addEventListener('click', async (e) => {
+    const targetSets = filteredSubmissions
+      .filter((sub) => state.selectedQaSetIds.has(sub.setId))
+      .map((sub) => setMap.get(sub.setId))
+      .filter((s) => s && !s.isDraft);
+    if (targetSets.length === 0) return;
+    await quickExportSetsFiles(targetSets, {
+      format: 'zip',
+      label: `${targetSets.length} Set(s)`,
+      buttonEl: e.currentTarget
+    });
+  });
+
   viewRoot.querySelectorAll('[data-open-submission-set]').forEach((btn) => {
     btn.addEventListener('click', () => {
       state.activeSetId = btn.dataset.openSubmissionSet;
       state.tab = 'sets';
       render();
     });
+  });
+
+  viewRoot.querySelectorAll('[data-quick-approve-set]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const sid = btn.dataset.quickApproveSet;
+      const targetSet = setMap.get(sid);
+      if (!targetSet) return;
+      const q = qaSummaryBySetId.get(sid);
+      if (q && (q.blockingFlagCount > 0 || q.unresolvedFlaggedCount > 0)) {
+        const ok = confirm(
+          `${sid} has ${q.unresolvedFlaggedCount} flagged photo(s)` +
+          `${q.blockingFlagCount > 0 ? ` (${q.blockingFlagCount} blocking)` : ''}. Approve all pending photos anyway?`
+        );
+        if (!ok) return;
+      }
+      await approveSetImages(targetSet, { includeFlagged: true, buttonEl: btn });
+      renderAdminDashboardView();
+    });
+  });
+
+  viewRoot.querySelectorAll('[data-quick-export-set]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const targetSet = setMap.get(btn.dataset.quickExportSet);
+      if (!targetSet) return;
+      await quickExportSetsFiles([targetSet], { format: 'zip', label: targetSet.setId, buttonEl: btn });
+    });
+  });
+
+  document.getElementById('btn-dash-approve-clean')?.addEventListener('click', async (e) => {
+    const btn = e.currentTarget;
+    const restore = setButtonLoading(btn, 'Approving…');
+    try {
+      const reviewer = state.adminAuth?.email ? `Admin (${state.adminAuth.email})` : 'Admin';
+      const updated = cleanAwaitingItems.map((im) => ({
+        ...im,
+        qaStatus: 'Internally Approved',
+        qcStatus: 'Pass',
+        qaReviewerId: reviewer,
+        collectorEscalatedToQa: false,
+        revision: (Number(im.revision) || 1) + 1
+      }));
+      await db.updateImagesBatch(updated);
+      await refreshData();
+      showToast(`Approved ${updated.length} clean photo(s) across Queue.`, 'pass');
+      renderAdminDashboardView();
+    } finally {
+      restore();
+    }
   });
 
   document.getElementById('btn-admin-push-qa')?.addEventListener('click', async (e) => {
@@ -3145,10 +4161,6 @@ function renderAdminDashboardView() {
     const selVal = document.getElementById('sel-admin-gallery-set')?.value || state.adminGallerySetFilter || 'all';
     const targetSets = selVal === 'all' ? state.sets : state.sets.filter((s) => s.setId === selVal);
     await openMultiSetBatchCurateModal(targetSets);
-  });
-
-  document.getElementById('btn-dash-auto-curate')?.addEventListener('click', async () => {
-    await openMultiSetBatchCurateModal(state.sets);
   });
 
   document.getElementById('btn-dash-ai-batch')?.addEventListener('click', async (e) => {
@@ -3868,6 +4880,7 @@ function renderCollectorSetWorkspaceInto(container, set, { embeddedInCapture = f
     (c) => c.setId === set.setId || (Array.isArray(c.setIds) && c.setIds.includes(set.setId))
   );
   const stageInfo = computeCollectorSessionStage(set, setImages, setConsents);
+  const storageQuota = getEffectiveStorageQuota();
   const workflow = stageInfo.workflow;
   const validation = workflow.validation;
   const bucketLabel = BUCKET_MAP[set.collectionBucket]?.label || set.collectionBucket || 'Photo Set';
@@ -3932,6 +4945,13 @@ function renderCollectorSetWorkspaceInto(container, set, { embeddedInCapture = f
         <span class="badge ${stageInfo.hasSharpReference ? 'badge-pass' : 'badge-info'}">${stageInfo.hasSharpReference ? 'Verified ✓' : 'Required First'}</span>
       </div>
 
+      ${storageQuota.isFull || storageQuota.isNearFull ? `
+        <div class="storage-card-box ${storageQuota.isFull ? 'is-blocked' : 'is-warn'}" style="margin-bottom:10px;">
+          <strong style="font-size:0.81rem;">${storageQuota.isFull ? 'Uploads Stopped — Supabase Storage Full' : 'Warning: Supabase Storage Nearly Full'}</strong>
+          <div style="font-size:0.77rem; margin-top:2px;">${esc(storageQuota.reason)}</div>
+        </div>
+      ` : ''}
+
       ${!sharpRefItem ? `
         <div id="col-sharp-dropzone" class="sharp-ref-drop-card">
           <div style="font-weight:700; font-size:0.94rem;">Upload Your Sharp Main Subject Photo</div>
@@ -3939,8 +4959,8 @@ function renderCollectorSetWorkspaceInto(container, set, { embeddedInCapture = f
             Auto-tagged as <span class="mono">T01_Sharp</span>. Keep iPhone on <strong>Options → Format: Current</strong> or pick via <strong>Files</strong>.
           </p>
           <div class="row-gap" style="justify-content:center;">
-            <button id="btn-col-upload-sharp-photos" class="btn btn-primary" type="button">Upload Sharp Photo</button>
-            <button id="btn-col-upload-sharp-files" class="btn btn-secondary" type="button">From Files</button>
+            <button id="btn-col-upload-sharp-photos" class="btn btn-primary" type="button" ${storageQuota.isFull ? 'disabled' : ''}>Upload Sharp Photo</button>
+            <button id="btn-col-upload-sharp-files" class="btn btn-secondary" type="button" ${storageQuota.isFull ? 'disabled' : ''}>From Files</button>
           </div>
         </div>
       ` : `
@@ -3968,7 +4988,7 @@ function renderCollectorSetWorkspaceInto(container, set, { embeddedInCapture = f
             </div>
           </div>
           <div class="row-gap">
-            <button id="btn-col-replace-sharp" class="btn btn-secondary btn-sm" type="button">Replace Sharp Photo</button>
+            <button id="btn-col-replace-sharp" class="btn btn-secondary btn-sm" type="button" ${storageQuota.isFull ? 'disabled' : ''}>Replace Sharp Photo</button>
           </div>
         </div>
       `}
@@ -3994,7 +5014,7 @@ function renderCollectorSetWorkspaceInto(container, set, { embeddedInCapture = f
 
       ${!step2Unlocked ? `
         <div style="padding:12px; border-radius:10px; border:1px dashed var(--border-strong); text-align:center; font-size:0.82rem; color:var(--ink-secondary);">
-          Complete Step 1 above first, or <button id="btn-col-unlock-batch" class="btn btn-ghost btn-sm" type="button" style="text-decoration:underline; min-height:28px; padding:2px 6px;">import all photos in one batch</button>.
+          Complete Step 1 above first, or <button id="btn-col-unlock-batch" class="btn btn-ghost btn-sm" type="button" style="text-decoration:underline; min-height:28px; padding:2px 6px;" ${storageQuota.isFull ? 'disabled' : ''}>import all photos in one batch</button>.
         </div>
       ` : `
         <div>
@@ -4006,7 +5026,7 @@ function renderCollectorSetWorkspaceInto(container, set, { embeddedInCapture = f
             <span style="font-size:0.78rem; font-weight:700; color:var(--ink-secondary);">
               Tap an effect to upload directly into that tag:
             </span>
-            <button id="btn-col-batch-blur-upload" class="btn btn-secondary btn-sm" type="button">
+            <button id="btn-col-batch-blur-upload" class="btn btn-secondary btn-sm" type="button" ${storageQuota.isFull ? 'disabled' : ''}>
               Upload Multiple Blur Photos${state.geminiServerEnabled ? ' (AI Auto-Tag)' : ''}
             </button>
           </div>
@@ -4024,7 +5044,7 @@ function renderCollectorSetWorkspaceInto(container, set, { embeddedInCapture = f
                   </div>
                   <div class="blur-slot-tip">${esc(eff.tip)}</div>
                   <div>
-                    <button class="btn ${cnt > 0 ? 'btn-secondary' : 'btn-primary'} btn-sm btn-block" type="button" data-col-slot-upload="${esc(eff.code)}">
+                    <button class="btn ${cnt > 0 ? 'btn-secondary' : 'btn-primary'} btn-sm btn-block" type="button" data-col-slot-upload="${esc(eff.code)}" ${storageQuota.isFull ? 'disabled' : ''}>
                       + Add ${esc(eff.label)}
                     </button>
                   </div>
@@ -4077,7 +5097,7 @@ function renderCollectorSetWorkspaceInto(container, set, { embeddedInCapture = f
                       </div>
                     ` : ''}
                     <div class="row-between" style="margin-top:auto; gap:4px;">
-                      <button class="btn btn-secondary btn-sm" style="min-height:30px; padding:3px 8px; font-size:0.72rem;" type="button" data-col-replace-img="${esc(im.id)}">Replace</button>
+                      <button class="btn btn-secondary btn-sm" style="min-height:30px; padding:3px 8px; font-size:0.72rem;" type="button" data-col-replace-img="${esc(im.id)}" ${storageQuota.isFull ? 'disabled' : ''}>Replace</button>
                       <button class="btn btn-danger btn-sm" style="min-height:30px; padding:3px 8px; font-size:0.72rem;" type="button" data-col-remove-img="${esc(im.id)}">Remove</button>
                     </div>
                     <input type="file" accept="image/jpeg,.jpg,.jpeg" class="sr-only" data-col-replace-input="${esc(im.id)}">
@@ -4156,11 +5176,11 @@ function renderCollectorSetWorkspaceInto(container, set, { embeddedInCapture = f
         <div class="row-gap">
           <button id="btn-col-next-set" class="btn btn-primary" type="button">+ Start Next Set</button>
           <button id="btn-col-finish-session" class="btn btn-secondary" type="button">Finish Session</button>
-          <button id="btn-col-submit-set" class="btn btn-secondary btn-sm" type="button" ${!step3Ready || isSubmitting ? 'disabled' : ''}>Re-Upload Changes</button>
+          <button id="btn-col-submit-set" class="btn btn-secondary btn-sm" type="button" ${!step3Ready || isSubmitting || storageQuota.isFull ? 'disabled' : ''}>${storageQuota.isFull ? 'Storage Full — Stopped' : 'Re-Upload Changes'}</button>
         </div>
       ` : `
-        <button id="btn-col-submit-set" class="btn ${step3Ready ? 'btn-pass' : 'btn-secondary'} btn-block" type="button" ${!step3Ready || isSubmitting ? 'disabled' : ''}>
-          ${isSubmitting ? 'Uploading Originals…' : 'Submit Set for QA'}
+        <button id="btn-col-submit-set" class="btn ${step3Ready && !storageQuota.isFull ? 'btn-pass' : 'btn-secondary'} btn-block" type="button" ${!step3Ready || isSubmitting || storageQuota.isFull ? 'disabled' : ''}>
+          ${isSubmitting ? 'Uploading Originals…' : (storageQuota.isFull ? 'Storage Full — Uploading Stopped' : 'Submit Set for QA')}
         </button>
       `}
 
@@ -4450,6 +5470,20 @@ function renderSetsList() {
   const readyCount = enriched.filter((x) => x.validation.ready && !x.set.isDraft).length;
   const openConflicts = state.conflicts.filter((c) => c.status === 'Open').length;
   const camp = state.meta?.campaign || {};
+  const filteredWithQa = filtered.map((item) => ({
+    ...item,
+    qaSummary: computeAdminSetQaSummary(item.set, item.imgs, item.cons)
+  }));
+  const pendingSetIdsInView = filteredWithQa
+    .filter(({ set, qaSummary }) => !set.isDraft && qaSummary.pendingCount > 0)
+    .map(({ set }) => set.setId);
+  const selectedSetObjs = filteredWithQa
+    .filter(({ set }) => !set.isDraft && state.selectedQaSetIds.has(set.setId))
+    .map((x) => x.set);
+  const selectedSetsPlan = planBatchSetApproval(selectedSetObjs, state.images, {
+    includeFlagged: true,
+    includeReshoot: false
+  });
 
   viewRoot.innerHTML = `
     <div class="card">
@@ -4463,6 +5497,7 @@ function renderSetsList() {
         </div>
         <div class="row-gap">
           ${openConflicts > 0 ? `<button id="btn-jump-conflicts" class="btn btn-warn btn-sm" type="button">Conflicts (${openConflicts})</button>` : ''}
+          ${state.sets.length > 0 ? `<button id="btn-sets-quick-export" class="btn btn-secondary btn-sm" type="button">Export Files</button>` : ''}
           <button id="btn-quick-new-set" class="btn btn-primary btn-sm" type="button">+ New Set</button>
         </div>
       </div>
@@ -4483,9 +5518,23 @@ function renderSetsList() {
           `).join('')}
         </div>
       </div>
+
+      ${filteredWithQa.length > 0 ? `
+        <div class="batch-action-bar" style="margin-top: 12px;" aria-label="Batch Set QA Toolbar">
+          <div class="row-gap" style="gap:6px;">
+            <strong style="font-size:0.8rem;">${selectedSetObjs.length} Set(s) selected</strong>
+            <button id="btn-batch-select-pending-sets" class="btn btn-ghost btn-sm" type="button" ${pendingSetIdsInView.length === 0 ? 'disabled' : ''}>Select All Pending (${pendingSetIdsInView.length})</button>
+            <button id="btn-batch-clear-sets" class="btn btn-ghost btn-sm" type="button" ${state.selectedQaSetIds.size === 0 ? 'disabled' : ''}>Clear</button>
+          </div>
+          <div class="row-gap">
+            <button id="btn-batch-approve-sets" class="btn btn-pass btn-sm" type="button" ${selectedSetsPlan.totalToApprove === 0 ? 'disabled' : ''}>Batch Approve Selected (${selectedSetsPlan.totalToApprove} photos)</button>
+            <button id="btn-batch-export-sets" class="btn btn-primary btn-sm" type="button" ${selectedSetObjs.length === 0 ? 'disabled' : ''}>Batch Export (${selectedSetObjs.length})</button>
+          </div>
+        </div>
+      ` : ''}
     </div>
 
-    ${filtered.length === 0 ? `
+    ${filteredWithQa.length === 0 ? `
       <div class="card empty-state" style="margin-top: 14px;">
         <p style="margin: 0 0 12px; font-weight: 600; color: var(--ink);">
           ${state.sets.length === 0 ? 'No Sets created yet' : 'No Sets match the current filter'}
@@ -4499,7 +5548,7 @@ function renderSetsList() {
       </div>
     ` : `
       <div class="sets-grid" style="margin-top: 14px;">
-        ${filtered.map(({ set, imgs, validation }) => {
+        ${filteredWithQa.map(({ set, imgs, validation, qaSummary }) => {
           const counts = validation.summaryCounts;
           const pct = Math.min(100, Math.round((counts.eligibleCount / TARGET_SET_IMAGES) * 100));
           const bucket = BUCKET_MAP[set.collectionBucket];
@@ -4511,33 +5560,44 @@ function renderSetsList() {
           const subName = set.submittedByName || set.createdByName || imgs.find((i) => i.uploadedByName)?.uploadedByName || '';
           const subEmail = set.submittedByEmail || set.createdByEmail || imgs.find((i) => i.uploadedByEmail)?.uploadedByEmail || '';
           const subDisplay = subEmail ? `${subName ? `${subName} (` : ''}${subEmail}${subName ? ')' : ''}` : (subName || 'Unassigned');
+          const topBadgeClass = set.isDraft
+            ? 'badge-info'
+            : (qaSummary.setApproved ? 'badge-pass' : (qaSummary.stage === 'ready-approve' ? 'badge-info' : (validation.ready ? 'badge-pass' : 'badge-warn')));
+          const topBadgeLabel = set.isDraft
+            ? 'Draft'
+            : (qaSummary.setApproved ? 'Approved ✓' : qaSummary.stageLabel);
           return `
             <article class="set-card" tabindex="0" data-open-set="${esc(set.setId)}">
               <div class="set-card-top">
-                <div>
+                <div style="min-width:0;">
+                  ${!set.isDraft ? `
+                    <label class="set-select-label" style="margin-bottom:4px;">
+                      <input type="checkbox" data-select-qa-set="${esc(set.setId)}" ${state.selectedQaSetIds.has(set.setId) ? 'checked' : ''}>
+                      <span>Select Set</span>
+                    </label>
+                  ` : ''}
                   <div class="set-folder-title">${esc(validation.folderName)}</div>
                   ${bucket ? `<div style="font-size:0.75rem; color:var(--ink-muted); margin-top:2px;">Bucket: <strong>${esc(bucket.label)}</strong></div>` : ''}
                   <div style="font-size:0.74rem; color:var(--ink-secondary); margin-top:2px;">
                     Submitted by <strong>${esc(subDisplay)}</strong> • <span class="mono">${esc(devLabel)}</span>
                   </div>
                 </div>
-                <span class="badge ${set.isDraft ? 'badge-info' : (validation.ready ? 'badge-pass' : 'badge-warn')}">
-                  ${set.isDraft ? 'Draft' : (validation.ready ? 'Ready' : 'Needs Review')}
-                </span>
+                <span class="badge ${topBadgeClass}">${esc(topBadgeLabel)}</span>
               </div>
 
               <div>
                 <div class="row-between" style="font-size: 0.78rem; color: var(--ink-secondary); margin-bottom: 5px;">
-                  <span>${counts.eligibleCount} / ${TARGET_SET_IMAGES} eligible JPGs (${counts.tCount} T • ${counts.fCount} F)</span>
+                  <span>${counts.eligibleCount} / ${TARGET_SET_IMAGES} eligible JPGs • QA ${qaSummary.approvedCount}/${qaSummary.totalPhotos} approved</span>
                   <span class="mono">${pct}%</span>
                 </div>
                 <div class="progress-track">
-                  <div class="progress-fill ${validation.ready ? 'pass' : (counts.eligibleCount >= 5 ? '' : 'warn')}" style="width: ${pct}%"></div>
+                  <div class="progress-fill ${validation.ready || qaSummary.setApproved ? 'pass' : (counts.eligibleCount >= 5 ? '' : 'warn')}" style="width: ${pct}%"></div>
                 </div>
               </div>
 
               <div class="set-meta-row">
                 <span class="badge ${counts.sharpCount >= 1 ? 'badge-pass' : 'badge-warn'}">Sharp: ${counts.sharpCount}</span>
+                ${qaSummary.unresolvedFlaggedCount > 0 ? `<span class="badge badge-warn">Flagged: ${qaSummary.unresolvedFlaggedCount}</span>` : ''}
                 ${set.lastAutoCuratedAt ? '<span class="badge badge-sharp-ref">★ Curated</span>' : ''}
                 ${offSubjCount > 0 ? `<span class="badge badge-danger">Off-Subject: ${offSubjCount}</span>` : ''}
                 <span class="badge ${counts.exifWarningCount === 0 && counts.deliveryJpegCount > 0 ? 'badge-pass' : 'badge-warn'}">
@@ -4552,6 +5612,13 @@ function renderSetsList() {
                   </span>
                 ` : ''}
               </div>
+
+              ${!set.isDraft && (qaSummary.exportableCount > 0 || qaSummary.pendingCount > 0) ? `
+                <div class="row-gap" style="padding-top:6px; border-top:1px solid var(--border);">
+                  ${qaSummary.pendingCount > 0 ? `<button class="btn btn-pass btn-sm" type="button" data-set-list-approve="${esc(set.setId)}">Approve Set ✓ (${qaSummary.pendingCount})</button>` : ''}
+                  ${qaSummary.exportableCount > 0 ? `<button class="btn btn-primary btn-sm" type="button" data-set-list-export="${esc(set.setId)}">Export ZIP</button>` : ''}
+                </div>
+              ` : ''}
             </article>
           `;
         }).join('')}
@@ -4559,11 +5626,83 @@ function renderSetsList() {
     `}
   `;
 
+  document.getElementById('btn-sets-quick-export')?.addEventListener('click', () => openQuickExportModal());
   document.getElementById('btn-quick-new-set')?.addEventListener('click', openAdminNewSetModal);
   document.getElementById('btn-empty-new-set')?.addEventListener('click', openAdminNewSetModal);
   document.getElementById('btn-jump-conflicts')?.addEventListener('click', () => {
     state.exportSubTab = 'coordinator';
     setActiveTab('devices-export');
+  });
+
+  viewRoot.querySelectorAll('.set-select-label').forEach((lbl) => {
+    lbl.addEventListener('click', (e) => e.stopPropagation());
+  });
+  viewRoot.querySelectorAll('[data-select-qa-set]').forEach((inp) => {
+    inp.addEventListener('click', (e) => e.stopPropagation());
+    inp.addEventListener('change', (e) => {
+      e.stopPropagation();
+      const sid = inp.dataset.selectQaSet;
+      if (inp.checked) state.selectedQaSetIds.add(sid);
+      else state.selectedQaSetIds.delete(sid);
+      renderSetsList();
+    });
+  });
+
+  document.getElementById('btn-batch-select-pending-sets')?.addEventListener('click', () => {
+    for (const sid of pendingSetIdsInView) state.selectedQaSetIds.add(sid);
+    renderSetsList();
+  });
+  document.getElementById('btn-batch-clear-sets')?.addEventListener('click', () => {
+    state.selectedQaSetIds.clear();
+    renderSetsList();
+  });
+  document.getElementById('btn-batch-approve-sets')?.addEventListener('click', async (e) => {
+    if (selectedSetObjs.length === 0) return;
+    const blockingSetCount = filteredWithQa.filter(
+      ({ set, qaSummary }) => state.selectedQaSetIds.has(set.setId) && (qaSummary.blockingFlagCount > 0 || qaSummary.unresolvedFlaggedCount > 0)
+    ).length;
+    if (blockingSetCount > 0) {
+      const ok = confirm(
+        `${blockingSetCount} selected Set(s) contain flagged photos. Batch-approve all ${selectedSetsPlan.totalToApprove} pending photo(s) across ${selectedSetsPlan.targetSetIds.length} Set(s)?`
+      );
+      if (!ok) return;
+    }
+    await approveMultipleSets(selectedSetObjs, { includeFlagged: true, buttonEl: e.currentTarget });
+    renderSetsList();
+  });
+  document.getElementById('btn-batch-export-sets')?.addEventListener('click', async (e) => {
+    if (selectedSetObjs.length === 0) return;
+    await quickExportSetsFiles(selectedSetObjs, {
+      format: 'zip',
+      label: `${selectedSetObjs.length} Set(s)`,
+      buttonEl: e.currentTarget
+    });
+  });
+
+  viewRoot.querySelectorAll('[data-set-list-approve]').forEach((btn) => {
+    btn.addEventListener('click', async (e) => {
+      e.stopPropagation();
+      const entry = filteredWithQa.find((x) => x.set.setId === btn.dataset.setListApprove);
+      if (!entry) return;
+      if (entry.qaSummary.blockingFlagCount > 0 || entry.qaSummary.unresolvedFlaggedCount > 0) {
+        const ok = confirm(
+          `${entry.set.setId} has ${entry.qaSummary.unresolvedFlaggedCount} flagged photo(s)` +
+          `${entry.qaSummary.blockingFlagCount > 0 ? ` (${entry.qaSummary.blockingFlagCount} blocking)` : ''}. Approve all pending photos anyway?`
+        );
+        if (!ok) return;
+      }
+      await approveSetImages(entry.set, { includeFlagged: true, buttonEl: btn });
+      renderSetsList();
+    });
+  });
+
+  viewRoot.querySelectorAll('[data-set-list-export]').forEach((btn) => {
+    btn.addEventListener('click', async (e) => {
+      e.stopPropagation();
+      const targetSet = state.sets.find((s) => s.setId === btn.dataset.setListExport);
+      if (!targetSet) return;
+      await quickExportSetsFiles([targetSet], { format: 'zip', label: targetSet.setId, buttonEl: btn });
+    });
   });
 
   const searchInput = document.getElementById('input-set-search');
@@ -4654,6 +5793,10 @@ async function hydrateSplitLoupeImages(setId, leftItem, rightItem, seq) {
 
 function renderAdminSetWorkspace(setId) {
   const mySeq = state.renderSeq;
+  if (state.lastWorkspaceSetId !== setId) {
+    state.selectedPhotoIds.clear();
+    state.lastWorkspaceSetId = setId;
+  }
   const set = state.sets.find((s) => s.setId === setId);
   if (!set) {
     state.activeSetId = null;
@@ -4665,13 +5808,19 @@ function renderAdminSetWorkspace(setId) {
   const setConsents = state.consents.filter(
     (c) => c.setId === setId || (Array.isArray(c.setIds) && c.setIds.includes(setId))
   );
-  const workflow = computeCollectorWorkflowState(set, setImages, setConsents);
+  const qaSummary = computeAdminSetQaSummary(set, setImages, setConsents);
+  const workflow = qaSummary.workflow;
   const validation = workflow.validation;
+  const storageQuota = getEffectiveStorageQuota();
   const counts = validation.summaryCounts;
   const pct = Math.min(100, Math.round((counts.eligibleCount / TARGET_SET_IMAGES) * 100));
   const bucket = BUCKET_MAP[set.collectionBucket];
 
   const activeItems = validation.computedNames.filter((i) => !i.superseded && !i.testFixture);
+  const activeIdSet = new Set(activeItems.map((it) => it.imageId));
+  for (const pid of Array.from(state.selectedPhotoIds)) {
+    if (!activeIdSet.has(pid)) state.selectedPhotoIds.delete(pid);
+  }
   const supersededItems = validation.computedNames.filter((i) => i.superseded || i.testFixture);
   const visibleNamed = activeItems.filter((item) => {
     if (state.photoFilter === 'T') return item.tf === 'T';
@@ -4700,18 +5849,21 @@ function renderAdminSetWorkspace(setId) {
 
   const isSubmitting = state.submittingSetId === set.setId;
   const subStatus = workflow.submissionStatus;
-  let statusBadgeClass = workflow.readyToSubmit ? 'badge-pass' : 'badge-warn';
-  let statusBadgeLabel = `Step ${workflow.currentStep}/7 • ${workflow.readyToSubmit ? 'Ready to Submit' : 'In Progress'}`;
-  if (subStatus === 'Submitted for QA') {
-    statusBadgeClass = 'badge-pass';
-    statusBadgeLabel = 'Submitted for QA';
-  } else if (subStatus === 'Queued for upload') {
-    statusBadgeClass = 'badge-warn';
-    statusBadgeLabel = 'Queued for upload';
-  } else if (set.isDraft) {
-    statusBadgeClass = 'badge-info';
-    statusBadgeLabel = 'Draft (Needs Set ID Range)';
-  }
+  const statusBadgeClass = qaSummary.setApproved
+    ? 'badge-pass'
+    : (qaSummary.stage === 'ready-approve'
+        ? 'badge-info'
+        : (qaSummary.stage === 'reshoot' ? 'badge-danger' : 'badge-warn'));
+  const statusBadgeLabel = qaSummary.stageLabel;
+
+  const subEmail = set.submittedByEmail || set.createdByEmail || setImages.find((i) => i.uploadedByEmail)?.uploadedByEmail || '';
+  const subName = set.submittedByName || set.createdByName || setImages.find((i) => i.uploadedByName)?.uploadedByName || subEmail || 'Unassigned Collector';
+  const devLabel = set.deviceLabel || getDeviceDisplayLabel(set.deviceId);
+  const checksPassedCount = validation.checks.filter((c) => c.pass).length;
+  const hasFailingCheck = checksPassedCount < validation.checks.length;
+  const adminActionableFlags = workflow.flaggedItems.filter(
+    (f) => f.item?.image?.qaStatus !== 'Internally Approved'
+  );
 
   const sharpRefItem =
     activeItems.find((it) => set.primaryReferenceImageId && it.imageId === set.primaryReferenceImageId) ||
@@ -4729,15 +5881,15 @@ function renderAdminSetWorkspace(setId) {
         <button id="btn-back-sets" class="btn btn-secondary btn-sm" type="button">← All Sets</button>
         <div class="row-gap">
           ${set.isDraft ? `<button id="btn-promote-draft" class="btn btn-pass btn-sm" type="button">Assign Official Set ID</button>` : ''}
-          <button id="btn-auto-curate-set" class="btn btn-pass btn-sm" type="button" ${state.aiBusy ? 'disabled' : ''}>${state.aiBusy ? 'AI Working…' : 'Auto-Curate & Name Set'}</button>
-          <button id="btn-ai-check-set" class="btn btn-primary btn-sm" type="button" ${state.aiBusy || allAiCandidates.length === 0 ? 'disabled' : ''}>
+          <button id="btn-top-export-set-zip" class="btn btn-primary btn-sm" type="button" ${qaSummary.exportableCount === 0 ? 'disabled' : ''}>Export ZIP (${qaSummary.exportableCount})</button>
+          <button id="btn-auto-curate-set" class="btn btn-pass btn-sm" type="button" ${state.aiBusy ? 'disabled' : ''}>${state.aiBusy ? 'AI Working…' : 'Auto-Curate'}</button>
+          <button id="btn-ai-check-set" class="btn btn-secondary btn-sm" type="button" ${state.aiBusy || allAiCandidates.length === 0 ? 'disabled' : ''}>
             ${state.aiBusy
               ? 'AI Checking…'
               : (uncheckedJpgCandidates.length > 0
-                  ? `AI Check Unchecked (${uncheckedJpgCandidates.length})`
+                  ? `AI Check (${uncheckedJpgCandidates.length})`
                   : `Re-check All (${allAiCandidates.length})`)}
           </button>
-          <button id="btn-set-guide" class="btn btn-secondary btn-sm" type="button">Photo Guide</button>
           <button id="btn-edit-set" class="btn btn-secondary btn-sm" type="button">Edit Set</button>
           <button id="btn-open-consent" class="btn ${validation.consentRequired && !validation.hasConsent ? 'btn-warn' : 'btn-secondary'} btn-sm" type="button">
             Consent (${setConsents.length})${validation.consentRequired && !validation.hasConsent ? ' • Required' : ''}
@@ -4748,27 +5900,87 @@ function renderAdminSetWorkspace(setId) {
 
       <div style="margin-top: 12px;">
         <div class="row-between">
-          <div>
-            <div class="mono" style="font-size: 1.1rem; font-weight: 800;">${esc(validation.folderName)}</div>
+          <div style="min-width:0;">
+            <div class="mono set-folder-heading">${esc(validation.folderName)}</div>
             <div style="font-size:0.8rem; color:var(--ink-secondary); margin-top:2px;">
-              Monthly Bucket: <strong>${esc(bucket?.label || set.collectionBucket || 'Unassigned')}</strong>
-              • Client Folder Subject: <strong class="mono">${esc(set.subjectCategory || 'Unresolved')}</strong>
+              Submitted by <strong>${esc(subName)}</strong>${subEmail ? ` (<span class="mono">${esc(subEmail)}</span>)` : ''}
+              • Device: <span class="mono">${esc(devLabel)}</span>
+              • Bucket: <strong>${esc(bucket?.label || set.collectionBucket || 'Unassigned')}</strong>
             </div>
             ${set.notes ? `<p class="section-subtitle">${esc(set.notes)}</p>` : ''}
           </div>
           <span class="badge ${statusBadgeClass}">${esc(statusBadgeLabel)}</span>
         </div>
 
-        ${subStatus === 'Submitted for QA' ? `
-          <div style="margin-top:10px; padding:10px 12px; border-radius:10px; background:var(--pass-soft); color:var(--pass); font-size:0.82rem; font-weight:600;">
-            <strong>Submitted for QA:</strong> Set folder <span class="mono">${esc(validation.folderName)}</span> (${activeItems.length} photo(s)) uploaded &amp; confirmed in Supabase${set.submittedForQaAt ? ` at ${esc(formatShortDate(set.submittedForQaAt))}` : ''}.
+        <div class="admin-qa-steps" aria-label="3-Step Admin QA Progress">
+          <div class="admin-qa-step ${qaSummary.unresolvedFlaggedCount === 0 && qaSummary.totalPhotos > 0 ? 'is-done' : (qaSummary.unresolvedFlaggedCount > 0 ? 'is-warn' : '')}">
+            <div class="admin-qa-step-title">1. Flagged Photos</div>
+            <div class="admin-qa-step-sub">${qaSummary.unresolvedFlaggedCount > 0 ? `${qaSummary.unresolvedFlaggedCount} to review` : 'All handled ✓'}</div>
           </div>
-        ` : ''}
+          <div class="admin-qa-step ${qaSummary.setApproved ? 'is-done' : (qaSummary.readyForSetApproval ? 'is-active' : '')}">
+            <div class="admin-qa-step-title">2. Set Approval</div>
+            <div class="admin-qa-step-sub">${qaSummary.approvedCount} / ${qaSummary.totalPhotos} approved</div>
+          </div>
+          <div class="admin-qa-step ${qaSummary.setApproved && qaSummary.exportableCount > 0 ? 'is-active' : ''}">
+            <div class="admin-qa-step-title">3. Export Files</div>
+            <div class="admin-qa-step-sub">${qaSummary.exportableCount} .JPG(s) ready</div>
+          </div>
+        </div>
+
+        ${qaSummary.totalPhotos > 0 ? (
+          qaSummary.unresolvedFlaggedCount > 0 ? `
+            <div class="admin-qa-banner is-flags">
+              <div>
+                <div style="font-weight:700; font-size:0.88rem; color:#92400E;">Step 1: Review ${qaSummary.unresolvedFlaggedCount} Flagged Photo(s) Below</div>
+                <div style="font-size:0.78rem; color:#B45309;">Once flagged photos are approved, fixed, or removed, 1-click Set Approval unlocks here — or batch-approve all pending items.</div>
+              </div>
+              <div class="row-gap">
+                <button id="btn-jump-flagged" class="btn btn-warn btn-sm" type="button">Jump to Flagged ↓</button>
+                ${qaSummary.cleanPendingCount > 0 ? `<button id="btn-admin-approve-clean-set" class="btn btn-pass btn-sm" type="button">Approve ${qaSummary.cleanPendingCount} Clean Photo(s)</button>` : ''}
+                ${qaSummary.pendingCount > 0 ? `<button id="btn-admin-approve-all-set" class="btn btn-primary btn-sm" type="button">Batch Approve All (${qaSummary.pendingCount})</button>` : ''}
+              </div>
+            </div>
+          ` : (qaSummary.readyForSetApproval ? `
+            <div class="admin-qa-banner is-ready">
+              <div>
+                <div style="font-weight:700; font-size:0.9rem; color:#065F46;">All Flagged Photos Handled — Ready for Set Approval</div>
+                <div style="font-size:0.78rem; color:#047857;">Approve the remaining ${qaSummary.pendingCount} photo(s) in ${esc(validation.folderName)} and stage it for export.</div>
+              </div>
+              <div class="row-gap">
+                <button id="btn-admin-approve-set" class="btn btn-pass" type="button">Approve Entire Set ✓</button>
+              </div>
+            </div>
+          ` : (qaSummary.setApproved ? `
+            <div class="admin-qa-banner is-approved">
+              <div>
+                <div style="font-weight:700; font-size:0.9rem; color:#065F46;">✓ Set Approved (${qaSummary.approvedCount}/${qaSummary.totalPhotos} Photos) — Ready to Export</div>
+                <div style="font-size:0.78rem; color:#047857;">Includes untouched raw .JPG folders${setConsents.length > 0 ? ', Consent PNG/JSONs' : ''} &amp; 2-sheet Delivery_Manifest.xlsx.</div>
+              </div>
+              <div class="row-gap">
+                <button id="btn-admin-export-set-zip" class="btn btn-primary btn-sm" type="button">Export Set Files (.zip)</button>
+                <button id="btn-admin-export-set-xlsx" class="btn btn-secondary btn-sm" type="button">Excel (.xlsx)</button>
+                <button id="btn-admin-back-qa" class="btn btn-ghost btn-sm" type="button">← Back to QA Queue</button>
+              </div>
+            </div>
+          ` : (qaSummary.reshootCount > 0 ? `
+            <div class="admin-qa-banner is-flags">
+              <div>
+                <div style="font-weight:700; font-size:0.88rem; color:#991B1B;">Reshoot Requested on ${qaSummary.reshootCount} Photo(s)</div>
+                <div style="font-size:0.78rem; color:#7F1D1D;">Waiting for collector replacement upload, permanent delete, or Admin override approval.</div>
+              </div>
+              <div class="row-gap">
+                ${qaSummary.cleanPendingCount > 0 ? `<button id="btn-admin-approve-clean-set" class="btn btn-pass btn-sm" type="button">Approve ${qaSummary.cleanPendingCount} Clean Photo(s)</button>` : ''}
+                ${qaSummary.pendingCount > 0 ? `<button id="btn-admin-approve-all-set" class="btn btn-primary btn-sm" type="button">Batch Approve All (${qaSummary.pendingCount})</button>` : ''}
+                ${qaSummary.exportableCount > 0 ? `<button id="btn-admin-export-set-zip" class="btn btn-secondary btn-sm" type="button">Export Current ZIP (${qaSummary.exportableCount})</button>` : ''}
+              </div>
+            </div>
+          ` : '')))
+        ) : ''}
 
         ${subStatus === 'Queued for upload' ? `
           <div class="row-between" style="margin-top:10px; padding:10px 12px; border-radius:10px; background:var(--warn-soft); color:#92400E; font-size:0.82rem; font-weight:600;">
-            <span><strong>Queued for upload:</strong> Original bytes stay safely in IndexedDB and will auto-upload when back online.${set.lastUploadError ? ` (${esc(set.lastUploadError)})` : ''}</span>
-            <button id="btn-retry-set-upload" class="btn btn-warn btn-sm" type="button" ${isSubmitting ? 'disabled' : ''}>${isSubmitting ? 'Uploading…' : 'Retry Upload Now'}</button>
+            <span><strong>Queued for upload:</strong> Original photos are staged safely locally until cloud sync completes.${set.lastUploadError ? ` (${esc(set.lastUploadError)})` : ''}</span>
+            <button id="btn-retry-set-upload" class="btn btn-warn btn-sm" type="button" ${isSubmitting || storageQuota.isFull ? 'disabled' : ''}>${isSubmitting ? 'Uploading…' : (storageQuota.isFull ? 'Storage Full' : 'Retry Upload Now')}</button>
           </div>
         ` : ''}
 
@@ -4777,15 +5989,6 @@ function renderAdminSetWorkspace(setId) {
             <strong>Architecture Bucket:</strong> Pick the applicable client Subject in <strong>Edit Set</strong> or per-image (skyline → <strong>Distant</strong>, stone/glass detail → <strong>DetailObject</strong>, signage → <strong>Text</strong>). Never use "Architecture" as a folder code.
           </div>
         ` : ''}
-
-        <div class="workflow-stepper" aria-label="7-Step Collector Workflow">
-          ${workflow.stepStatuses.map((st) => `
-            <div class="stepper-pill ${st.status === 'done' ? 'is-done' : (st.status === 'warn' ? 'is-warn' : (st.status === 'active' ? 'is-active' : ''))}">
-              <div class="stepper-head"><span class="stepper-num">${st.status === 'done' ? '✓' : st.step}</span><span>${esc(st.title)}</span></div>
-              <div class="stepper-detail">${esc(st.detail)}</div>
-            </div>
-          `).join('')}
-        </div>
 
         <div style="margin-top: 10px;">
           <div class="row-between" style="font-size: 0.8rem; color: var(--ink-secondary); margin-bottom: 5px;">
@@ -4798,48 +6001,61 @@ function renderAdminSetWorkspace(setId) {
         </div>
       </div>
 
-      <div class="checklist" style="margin-top: 12px;">
-        ${validation.checks.map((chk) => `
-          <div class="check-item ${chk.pass ? 'is-pass' : 'is-fail'}">
-            <span class="check-dot" aria-hidden="true">${chk.pass ? '✓' : '!'}</span>
-            <div>
-              <div class="check-label">${esc(chk.label)}</div>
-              <div class="check-detail">${esc(chk.detail)}</div>
+      <details class="details-box" style="margin-top: 12px;" ${hasFailingCheck ? 'open' : ''}>
+        <summary>Compliance Checklist (${checksPassedCount}/${validation.checks.length} Passed)</summary>
+        <div class="checklist" style="margin-top: 8px;">
+          ${validation.checks.map((chk) => `
+            <div class="check-item ${chk.pass ? 'is-pass' : 'is-fail'}">
+              <span class="check-dot" aria-hidden="true">${chk.pass ? '✓' : '!'}</span>
+              <div>
+                <div class="check-label">${esc(chk.label)}</div>
+                <div class="check-detail">${esc(chk.detail)}</div>
+              </div>
             </div>
-          </div>
-        `).join('')}
-      </div>
+          `).join('')}
+        </div>
+      </details>
     </div>
 
-    <div class="card" style="margin-top: 14px;">
-      <div id="import-dropzone" class="import-box">
+    <details class="card details-box" style="margin-top: 14px;" ${activeItems.length === 0 ? 'open' : ''}>
+      <summary style="font-weight:700; font-size:0.9rem;">Add / Import Raw Photos to This Set</summary>
+      <div id="import-dropzone" class="import-box" style="margin-top:10px;">
+        ${storageQuota.isFull || storageQuota.isNearFull ? `
+          <div class="storage-card-box ${storageQuota.isFull ? 'is-blocked' : 'is-warn'}" style="margin-bottom:10px; text-align:left;">
+            <strong style="font-size:0.82rem;">${storageQuota.isFull ? 'Uploads Stopped — Supabase Storage Full' : 'Warning: Supabase Storage Nearly Full'}</strong>
+            <div style="font-size:0.78rem; margin-top:2px;">${esc(storageQuota.reason)}</div>
+          </div>
+        ` : ''}
         <div style="font-weight: 700; font-size: 0.94rem;">Import Raw Photos &amp; Run Automated Checks</div>
         <div style="font-size: 0.79rem; color: var(--ink-muted); margin-top: 3px;">
           Checks file format, EXIF, duplicates, count &amp; sharp reference.
         </div>
         <div class="import-btn-row">
-          <button id="btn-import-photos" class="btn btn-primary" type="button">Import from Photos</button>
-          <button id="btn-import-files" class="btn btn-secondary" type="button">Import from Files (Zero-Touch)</button>
+          <button id="btn-import-photos" class="btn btn-primary" type="button" ${storageQuota.isFull ? 'disabled' : ''}>Import from Photos</button>
+          <button id="btn-import-files" class="btn btn-secondary" type="button" ${storageQuota.isFull ? 'disabled' : ''}>Import from Files (Zero-Touch)</button>
         </div>
         <input id="input-import-photos" type="file" multiple accept="image/jpeg,image/heic,image/heif,.jpg,.jpeg,.heic,.heif" class="sr-only">
         <input id="input-import-files" type="file" multiple class="sr-only">
       </div>
-    </div>
+    </details>
 
-    ${workflow.flaggedItems.length > 0 ? `
-      <section class="card flagged-panel" aria-label="Flagged Photos">
+    ${adminActionableFlags.length > 0 ? `
+      <section id="admin-flagged-panel" class="card flagged-panel" aria-label="Flagged Photos">
         <div class="section-header" style="margin-bottom: 8px;">
           <div>
-            <h3 class="section-title">Flagged Photos (${workflow.flaggedItems.length})</h3>
-            <p class="section-subtitle">Intentionally blurred photos can pass. AI uncertainty goes to human QA.</p>
+            <h3 class="section-title">Flagged Photos (${adminActionableFlags.length})</h3>
+            <p class="section-subtitle">Approve intentional blurs, fix labels, request reshoot, or delete off-subject images — Set Approval unlocks immediately once cleared.</p>
           </div>
-          <span class="badge ${workflow.blockingFlags.length > 0 ? 'badge-danger' : 'badge-ai'}">
-            ${workflow.blockingFlags.length > 0 ? `${workflow.blockingFlags.length} Blocker(s)` : 'Ready for QA Escalation'}
-          </span>
+          <div class="row-gap">
+            <span class="badge ${workflow.blockingFlags.length > 0 ? 'badge-danger' : 'badge-warn'}">
+              ${workflow.blockingFlags.length > 0 ? `${workflow.blockingFlags.length} Blocker(s)` : `${adminActionableFlags.length} Need QA Decision`}
+            </span>
+            <button id="btn-flag-approve-all" class="btn btn-pass btn-sm" type="button">Approve All Flagged (${adminActionableFlags.length})</button>
+          </div>
         </div>
 
         <div class="stack-sm">
-          ${workflow.flaggedItems.map((f) => {
+          ${adminActionableFlags.map((f) => {
             const it = f.item;
             const img = it.image;
             const thumb = state.thumbnails.get(img.id);
@@ -4854,17 +6070,16 @@ function renderAdminSetWorkspace(setId) {
                     <div style="font-size:0.77rem; color:${f.blocksSubmission ? 'var(--danger)' : '#92400E'}; margin-top:3px;">
                       ${f.reasons.map((r) => esc(r)).join(' • ')}
                     </div>
-                    ${f.escalatedToQa ? `<span class="badge badge-pass" style="margin-top:4px;">Sent to QA Reviewer</span>` : ''}
+                    ${img.qaStatus === 'Needs Reshoot' ? '<span class="badge badge-danger" style="margin-top:4px;">Needs Reshoot</span>' : ''}
+                    ${f.escalatedToQa ? '<span class="badge badge-ai" style="margin-top:4px;">Collector Escalated to QA</span>' : ''}
                   </div>
                 </div>
                 <div class="row-gap">
-                  <button class="btn btn-secondary btn-sm" type="button" data-flag-correct="${esc(img.id)}">Correct label</button>
-                  <button class="btn btn-secondary btn-sm" type="button" data-flag-replace="${esc(img.id)}">Replace file</button>
-                  <button class="btn btn-secondary btn-sm" type="button" data-flag-retake="${esc(img.id)}">Retake photo</button>
-                  <button class="btn ${f.escalatedToQa ? 'btn-pass' : 'btn-primary'} btn-sm" type="button" data-flag-send-qa="${esc(img.id)}">
-                    ${f.escalatedToQa ? 'Sent to QA ✓' : 'Send to QA'}
-                  </button>
-                  <button class="btn ${f.offSubject ? 'btn-danger' : 'btn-secondary'} btn-sm" type="button" data-flag-delete-permanent="${esc(img.id)}">Delete Permanently</button>
+                  <button class="btn btn-pass btn-sm" type="button" data-flag-admin-approve="${esc(img.id)}">Approve Anyway ✓</button>
+                  <button class="btn btn-secondary btn-sm" type="button" data-flag-correct="${esc(img.id)}">Fix Label</button>
+                  <button class="btn btn-warn btn-sm" type="button" data-flag-admin-reshoot="${esc(img.id)}">Request Reshoot</button>
+                  <button class="btn btn-secondary btn-sm" type="button" data-open-lightbox="${esc(img.id)}">Preview</button>
+                  <button class="btn ${f.offSubject ? 'btn-danger' : 'btn-ghost'} btn-sm" type="button" data-flag-delete-permanent="${esc(img.id)}">Delete Permanently</button>
                 </div>
               </div>
             `;
@@ -4886,8 +6101,8 @@ function renderAdminSetWorkspace(setId) {
           </div>
           <div class="row-gap">
             ${validation.consentRequired && !validation.hasConsent ? `<button id="btn-step-open-consent" class="btn btn-warn btn-sm" type="button">Collect Consent</button>` : ''}
-            <button id="btn-confirm-upload-set" class="btn ${workflow.readyToSubmit ? 'btn-pass' : 'btn-secondary'}" type="button" ${!workflow.readyToSubmit || isSubmitting ? 'disabled' : ''}>
-              ${isSubmitting ? 'Uploading Originals…' : (subStatus === 'Submitted for QA' ? 'Re-Upload Set Update' : 'Confirm & Upload Set')}
+            <button id="btn-confirm-upload-set" class="btn ${workflow.readyToSubmit && !storageQuota.isFull ? 'btn-pass' : 'btn-secondary'}" type="button" ${!workflow.readyToSubmit || isSubmitting || storageQuota.isFull ? 'disabled' : ''}>
+              ${isSubmitting ? 'Uploading Originals…' : (storageQuota.isFull ? 'Storage Full — Upload Stopped' : (subStatus === 'Submitted for QA' ? 'Re-Upload Set Update' : 'Confirm & Upload Set'))}
             </button>
           </div>
         </div>
@@ -4947,6 +6162,18 @@ function renderAdminSetWorkspace(setId) {
           <p style="margin: 4px 0 0; font-size: 0.82rem;">Use the Import buttons above (or drag-and-drop raw .JPG files here).</p>
         </div>
       ` : `
+        <div class="batch-action-bar" aria-label="Per-Photo Batch Approval Toolbar">
+          <div class="row-gap" style="gap:6px;">
+            <strong id="batch-photo-selected-count" style="font-size:0.8rem;">${state.selectedPhotoIds.size} selected</strong>
+            <button id="btn-photo-select-pending" class="btn btn-ghost btn-sm" type="button" ${qaSummary.pendingCount === 0 ? 'disabled' : ''}>Select Pending (${qaSummary.pendingCount})</button>
+            <button id="btn-photo-select-all" class="btn btn-ghost btn-sm" type="button">Select All (${visibleNamed.length})</button>
+            <button id="btn-photo-clear-select" class="btn btn-ghost btn-sm" type="button">Clear</button>
+          </div>
+          <div class="row-gap">
+            <button id="btn-batch-approve-photos" class="btn btn-pass btn-sm" type="button" ${state.selectedPhotoIds.size === 0 ? 'disabled' : ''}>${state.selectedPhotoIds.size > 0 ? `Batch Approve Selected (${state.selectedPhotoIds.size})` : 'Batch Approve Selected'}</button>
+            <button id="btn-batch-reshoot-photos" class="btn btn-warn btn-sm" type="button" ${state.selectedPhotoIds.size === 0 ? 'disabled' : ''}>${state.selectedPhotoIds.size > 0 ? `Batch Reshoot (${state.selectedPhotoIds.size})` : 'Batch Reshoot'}</button>
+          </div>
+        </div>
         <div class="photo-list">
           ${visibleNamed.map((item) => renderPhotoCardHtml(set, item, activeItems, setConsents)).join('')}
         </div>
@@ -5433,6 +6660,12 @@ function renderPhotoCardHtml(set, item, allActive, setConsents) {
 
           <div class="photo-actions-row">
             <div class="photo-actions-group">
+              <label class="photo-select-check">
+                <input type="checkbox" data-select-photo="${esc(img.id)}" ${state.selectedPhotoIds.has(img.id) ? 'checked' : ''}>
+                <span>Select</span>
+              </label>
+              ${img.qaStatus !== 'Internally Approved' ? `<button class="btn btn-pass btn-sm" type="button" data-card-approve="${esc(img.id)}">Approve ✓</button>` : '<span class="badge badge-pass">Approved ✓</span>'}
+              <button class="btn btn-warn btn-sm" type="button" data-card-reshoot="${esc(img.id)}">Reshoot</button>
               <button class="btn btn-secondary btn-sm" type="button" data-move-up="${esc(img.id)}" ${fullIndex <= 0 ? 'disabled' : ''}>↑</button>
               <button class="btn btn-secondary btn-sm" type="button" data-move-down="${esc(img.id)}" ${fullIndex >= allActive.length - 1 ? 'disabled' : ''}>↓</button>
               <button class="btn btn-primary btn-sm" type="button" data-inspect-in-pane="${esc(img.id)}">Inspect in Split View</button>
@@ -5458,6 +6691,7 @@ async function applyImageUpdateWithReopen(img, patch) {
 function wireSetWorkspaceEvents(set, _validation, activeItems, rightItem) {
   document.getElementById('btn-back-sets')?.addEventListener('click', () => {
     state.activeSetId = null;
+    state.selectedPhotoIds.clear();
     render();
   });
 
@@ -6014,6 +7248,70 @@ function wireSetWorkspaceEvents(set, _validation, activeItems, rightItem) {
     });
   });
 
+  viewRoot.querySelectorAll('[data-flag-admin-approve]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const img = getImg(btn.dataset.flagAdminApprove);
+      if (!img) return;
+      const done = setButtonLoading(btn, 'Approving…');
+      try {
+        await applyAdminQaAction(set, img, 'Internally Approved');
+        showToast('Flagged photo approved ✓', 'pass', 2500);
+        renderSetWorkspace(set.setId);
+      } finally {
+        done();
+      }
+    });
+  });
+
+  viewRoot.querySelectorAll('[data-flag-admin-reshoot]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const img = getImg(btn.dataset.flagAdminReshoot);
+      if (!img) return;
+      const reason = prompt('Reshoot reason visible to collector:', img.reshootReason || 'Reshoot requested by Admin QA');
+      if (reason === null) return;
+      const done = setButtonLoading(btn, 'Saving…');
+      try {
+        await applyAdminQaAction(set, img, 'Needs Reshoot', reason.trim() || 'Reshoot requested by Admin QA');
+        showToast('Reshoot requested & synced.', 'warn');
+        renderSetWorkspace(set.setId);
+      } finally {
+        done();
+      }
+    });
+  });
+
+  viewRoot.querySelectorAll('[data-card-approve]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const img = getImg(btn.dataset.cardApprove);
+      if (!img) return;
+      const done = setButtonLoading(btn, 'Saving…');
+      try {
+        await applyAdminQaAction(set, img, 'Internally Approved');
+        showToast('Approved ✓', 'pass', 2000);
+        renderSetWorkspace(set.setId);
+      } finally {
+        done();
+      }
+    });
+  });
+
+  viewRoot.querySelectorAll('[data-card-reshoot]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const img = getImg(btn.dataset.cardReshoot);
+      if (!img) return;
+      const reason = prompt('Reshoot reason for collector:', img.reshootReason || 'Reshoot requested by Admin QA');
+      if (reason === null) return;
+      const done = setButtonLoading(btn, 'Saving…');
+      try {
+        await applyAdminQaAction(set, img, 'Needs Reshoot', reason.trim() || 'Reshoot requested by Admin QA');
+        showToast('Reshoot requested.', 'warn');
+        renderSetWorkspace(set.setId);
+      } finally {
+        done();
+      }
+    });
+  });
+
   viewRoot.querySelectorAll('[data-flag-retake]').forEach((btn) => {
     btn.addEventListener('click', () => {
       const img = getImg(btn.dataset.flagRetake);
@@ -6066,6 +7364,156 @@ function wireSetWorkspaceEvents(set, _validation, activeItems, rightItem) {
     });
   });
 
+  document.getElementById('btn-jump-flagged')?.addEventListener('click', () => {
+    document.getElementById('admin-flagged-panel')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  });
+
+  document.getElementById('btn-admin-approve-clean-set')?.addEventListener('click', async (e) => {
+    await approveSetImages(set, { includeFlagged: false, buttonEl: e.currentTarget });
+    renderSetWorkspace(set.setId);
+  });
+
+  document.getElementById('btn-admin-approve-set')?.addEventListener('click', async (e) => {
+    await approveSetImages(set, { includeFlagged: true, buttonEl: e.currentTarget });
+    state.selectedPhotoIds.clear();
+    renderSetWorkspace(set.setId);
+  });
+
+  const handleBatchApproveAllInSet = async (e) => {
+    const setImgs = state.images.filter((i) => i.setId === set.setId && !isImageSuperseded(i) && !i.isTestFixture);
+    const setCons = state.consents.filter((c) => c.setId === set.setId || (Array.isArray(c.setIds) && c.setIds.includes(set.setId)));
+    const qaSum = computeAdminSetQaSummary(set, setImgs, setCons);
+    if (qaSum.blockingFlagCount > 0 || qaSum.unresolvedFlaggedCount > 0) {
+      const ok = confirm(
+        `This Set has ${qaSum.unresolvedFlaggedCount} flagged photo(s)` +
+        `${qaSum.blockingFlagCount > 0 ? ` (${qaSum.blockingFlagCount} blocking)` : ''}. ` +
+        `Batch-approve all remaining pending photos in ${set.setId}?`
+      );
+      if (!ok) return;
+    }
+    await approveSetImages(set, { includeFlagged: true, buttonEl: e.currentTarget });
+    state.selectedPhotoIds.clear();
+    renderSetWorkspace(set.setId);
+  };
+  document.getElementById('btn-admin-approve-all-set')?.addEventListener('click', handleBatchApproveAllInSet);
+
+  document.getElementById('btn-flag-approve-all')?.addEventListener('click', async (e) => {
+    const setImgs = state.images.filter((i) => i.setId === set.setId && !isImageSuperseded(i) && !i.isTestFixture);
+    const setCons = state.consents.filter((c) => c.setId === set.setId || (Array.isArray(c.setIds) && c.setIds.includes(set.setId)));
+    const qaSum = computeAdminSetQaSummary(set, setImgs, setCons);
+    const flaggedIds = (qaSum.workflow?.flaggedItems || [])
+      .map((f) => f.item?.image)
+      .filter((im) => im && im.qaStatus !== 'Internally Approved')
+      .map((im) => im.id);
+    if (flaggedIds.length === 0) {
+      showToast('No unresolved flagged photos remain.', 'info');
+      return;
+    }
+    if (qaSum.blockingFlagCount > 0) {
+      const ok = confirm(
+        `There are ${qaSum.blockingFlagCount} blocking flag(s) in these ${flaggedIds.length} flagged photo(s). Approve all ${flaggedIds.length} flagged photo(s) anyway?`
+      );
+      if (!ok) return;
+    }
+    await batchUpdateSelectedPhotosInSet(set, flaggedIds, {
+      qaStatus: 'Internally Approved',
+      buttonEl: e.currentTarget
+    });
+    renderSetWorkspace(set.setId);
+  });
+
+  const syncPhotoBatchBar = () => {
+    const n = state.selectedPhotoIds.size;
+    const countEl = document.getElementById('batch-photo-selected-count');
+    if (countEl) countEl.textContent = `${n} selected`;
+    const approveBtn = document.getElementById('btn-batch-approve-photos');
+    if (approveBtn) {
+      approveBtn.disabled = n === 0;
+      approveBtn.textContent = n > 0 ? `Batch Approve Selected (${n})` : 'Batch Approve Selected';
+    }
+    const reshootBtn = document.getElementById('btn-batch-reshoot-photos');
+    if (reshootBtn) {
+      reshootBtn.disabled = n === 0;
+      reshootBtn.textContent = n > 0 ? `Batch Reshoot (${n})` : 'Batch Reshoot';
+    }
+  };
+
+  viewRoot.querySelectorAll('[data-select-photo]').forEach((inp) => {
+    inp.addEventListener('change', () => {
+      const pid = inp.dataset.selectPhoto;
+      if (inp.checked) state.selectedPhotoIds.add(pid);
+      else state.selectedPhotoIds.delete(pid);
+      syncPhotoBatchBar();
+    });
+  });
+
+  document.getElementById('btn-photo-select-pending')?.addEventListener('click', () => {
+    state.selectedPhotoIds.clear();
+    for (const it of activeItems) {
+      const im = it.image;
+      if (im && im.qaStatus !== 'Internally Approved' && !isImageRejectedOrHeld(im)) {
+        state.selectedPhotoIds.add(im.id);
+      }
+    }
+    viewRoot.querySelectorAll('[data-select-photo]').forEach((inp) => {
+      inp.checked = state.selectedPhotoIds.has(inp.dataset.selectPhoto);
+    });
+    syncPhotoBatchBar();
+  });
+
+  document.getElementById('btn-photo-select-all')?.addEventListener('click', () => {
+    state.selectedPhotoIds.clear();
+    viewRoot.querySelectorAll('[data-select-photo]').forEach((inp) => {
+      state.selectedPhotoIds.add(inp.dataset.selectPhoto);
+      inp.checked = true;
+    });
+    syncPhotoBatchBar();
+  });
+
+  document.getElementById('btn-photo-clear-select')?.addEventListener('click', () => {
+    state.selectedPhotoIds.clear();
+    viewRoot.querySelectorAll('[data-select-photo]').forEach((inp) => {
+      inp.checked = false;
+    });
+    syncPhotoBatchBar();
+  });
+
+  document.getElementById('btn-batch-approve-photos')?.addEventListener('click', async (e) => {
+    const ids = Array.from(state.selectedPhotoIds);
+    if (ids.length === 0) return;
+    await batchUpdateSelectedPhotosInSet(set, ids, { qaStatus: 'Internally Approved', buttonEl: e.currentTarget });
+    renderSetWorkspace(set.setId);
+  });
+
+  document.getElementById('btn-batch-reshoot-photos')?.addEventListener('click', async (e) => {
+    const ids = Array.from(state.selectedPhotoIds);
+    if (ids.length === 0) return;
+    const reason = prompt(`Reshoot reason for ${ids.length} selected photo(s):`, 'Reshoot requested by Admin QA (Batch)');
+    if (reason === null) return;
+    await batchUpdateSelectedPhotosInSet(set, ids, {
+      qaStatus: 'Needs Reshoot',
+      reshootReason: reason.trim() || 'Reshoot requested by Admin QA',
+      buttonEl: e.currentTarget
+    });
+    renderSetWorkspace(set.setId);
+  });
+
+  const exportSetZipHandler = async (e) => {
+    await quickExportSetsFiles([set], { format: 'zip', label: set.setId, buttonEl: e.currentTarget });
+  };
+  document.getElementById('btn-top-export-set-zip')?.addEventListener('click', exportSetZipHandler);
+  document.getElementById('btn-admin-export-set-zip')?.addEventListener('click', exportSetZipHandler);
+
+  document.getElementById('btn-admin-export-set-xlsx')?.addEventListener('click', async (e) => {
+    await quickExportSetsFiles([set], { format: 'xlsx', label: set.setId, buttonEl: e.currentTarget });
+  });
+
+  document.getElementById('btn-admin-back-qa')?.addEventListener('click', () => {
+    state.activeSetId = null;
+    state.selectedPhotoIds.clear();
+    setActiveTab('dashboard');
+  });
+
   document.getElementById('btn-step-open-consent')?.addEventListener('click', () => openConsentModal(set));
 
   const handleConfirmUpload = async (e) => {
@@ -6085,6 +7533,18 @@ function wireSetWorkspaceEvents(set, _validation, activeItems, rightItem) {
 async function handleFileImports(set, fileList, { slotType = 'auto', autoCheckOverride = null } = {}) {
   const files = Array.from(fileList);
   if (files.length === 0) return;
+
+  const incomingBytes = files.reduce((sum, f) => sum + (Number(f?.size) || 0), 0);
+  const preQuota = getEffectiveStorageQuota({ incomingBytes });
+  if (preQuota.configured && preQuota.uploadBlocked) {
+    updateStorageQuotaBanner();
+    showToast(
+      preQuota.reason || 'Supabase storage is full — uploading more images has been stopped.',
+      'danger',
+      5500
+    );
+    return;
+  }
 
   const existingSetImages = state.images.filter((i) => i.setId === set.setId && !isImageSuperseded(i));
   let nextSort = state.images
@@ -6218,6 +7678,8 @@ async function handleFileImports(set, fileList, { slotType = 'auto', autoCheckOv
   }
 
   await refreshData();
+  const postQuota = getEffectiveStorageQuota();
+  updateStorageQuotaBanner();
   if (heicCount > 0) {
     showToast(`Imported ${importedCount} file(s). ${heicCount} HEIC detected — convert preserving EXIF.`, 'warn', 4500);
   } else if (exifWarnCount > 0 || similarityWarnCount > 0) {
@@ -6229,6 +7691,9 @@ async function handleFileImports(set, fileList, { slotType = 'auto', autoCheckOv
         : `Imported ${importedCount} untouched photo(s) with verified EXIF.`,
       'pass'
     );
+  }
+  if (importedCount > 0 && postQuota.configured && (postQuota.isFull || postQuota.isNearFull)) {
+    showToast(postQuota.reason, postQuota.isFull ? 'danger' : 'warn', 5200);
   }
   renderSetWorkspace(set.setId);
 
@@ -6299,6 +7764,17 @@ async function handleFileImports(set, fileList, { slotType = 'auto', autoCheckOv
 }
 
 async function handleRejectedReplacement(set, rejectedImg, file) {
+  const preQuota = getEffectiveStorageQuota({ incomingBytes: Number(file?.size) || 0 });
+  if (preQuota.configured && preQuota.uploadBlocked) {
+    updateStorageQuotaBanner();
+    showToast(
+      preQuota.reason || 'Supabase storage is full — uploading more images has been stopped.',
+      'danger',
+      5500
+    );
+    return;
+  }
+
   startGlobalLoading({
     kind: 'import',
     title: 'Uploading Replacement Photo',
@@ -6341,6 +7817,7 @@ async function handleRejectedReplacement(set, rejectedImg, file) {
       replacementThumbnailDataUrl: thumbUrl
     });
     await refreshData();
+    updateStorageQuotaBanner();
     state.reviewPane.rightId = replacementRecord.id;
     showToast('Replacement uploaded. Rejected original retained in traceable history.', 'pass');
     renderSetWorkspace(set.setId);
@@ -6352,6 +7829,17 @@ async function handleRejectedReplacement(set, rejectedImg, file) {
 async function handleHeicReplacement(setId, imageId, file) {
   const existing = state.images.find((i) => i.id === imageId);
   if (!existing) return;
+
+  const preQuota = getEffectiveStorageQuota({ incomingBytes: Number(file?.size) || 0 });
+  if (preQuota.configured && preQuota.uploadBlocked) {
+    updateStorageQuotaBanner();
+    showToast(
+      preQuota.reason || 'Supabase storage is full — uploading more images has been stopped.',
+      'danger',
+      5500
+    );
+    return;
+  }
 
   startGlobalLoading({
     kind: 'import',
@@ -6393,6 +7881,7 @@ async function handleHeicReplacement(setId, imageId, file) {
     });
 
     await refreshData();
+    updateStorageQuotaBanner();
     showToast(ver.note, ver.verified ? 'pass' : 'warn', 4500);
     renderSetWorkspace(setId);
   } finally {
@@ -7231,10 +8720,10 @@ function renderQuotasView() {
 function renderDevicesAndExportView() {
   const isAdmin = Boolean(state.adminAuth?.authenticated);
   const tabs = [
-    ['coordinator', 'Coordinator & Ranges'],
+    ['delivery', 'Export & Delivery'],
     ['devices', `Devices (${state.devices.length})`],
-    ['delivery', 'Delivery & Backups'],
-    ['supabase', 'Supabase Sync']
+    ['supabase', 'Cloud Sync'],
+    ['coordinator', 'Coordinator & Ranges']
   ];
 
   viewRoot.innerHTML = `
@@ -7327,7 +8816,7 @@ function renderCoordinatorSubtab(container) {
       <div class="section-header">
         <div>
           <h2 class="section-title">Authoritative Set ID Range Ledger (${state.allocations.length})</h2>
-          <p class="section-subtitle">Reserve non-overlapping 4-digit Set ID ranges per phone/collector &amp; issue offline assignment files</p>
+          <p class="section-subtitle">Reserve non-overlapping 4-digit Set ID ranges per phone/collector &amp; issue JSON assignment files</p>
         </div>
         <div class="row-gap">
           <button id="btn-import-assignment" class="btn btn-secondary btn-sm" type="button">Import Assignment (Phone)</button>
@@ -7390,7 +8879,7 @@ function renderCoordinatorSubtab(container) {
     <div class="card" style="margin-top: 14px;">
       <div class="section-header">
         <div>
-          <h2 class="section-title">Offline Return Packages &amp; Idempotent Merge</h2>
+          <h2 class="section-title">JSON Return Packages &amp; Idempotent Merge</h2>
           <p class="section-subtitle">Export phone return JSON or merge collector returns safely (hash/revision conflict detection)</p>
         </div>
         <div class="row-gap">
@@ -7742,151 +9231,182 @@ function renderDeliverySubtab(container) {
   const conMap = getConsentsBySetMap();
   const gov = state.meta?.governance || {};
 
+  const qaBySetId = new Map();
+  const approvedSetIds = [];
+  for (const s of state.sets) {
+    const sImgs = imgMap.get(s.setId) || [];
+    const sCons = conMap.get(s.setId) || [];
+    const qaSum = computeAdminSetQaSummary(s, sImgs, sCons);
+    qaBySetId.set(s.setId, qaSum);
+    if (!s.isDraft && qaSum.setApproved) approvedSetIds.push(s.setId);
+  }
+
   const selectedSets = state.sets.filter((s) => state.selectedExportSetIds.has(s.setId) && !s.isDraft);
   const preflight = selectedSets.length > 0
     ? buildPreflightForSets(selectedSets, imgMap, gov)
     : { readyForClientDelivery: false, readyForDraft: false, blockers: [], governanceMissing: [], deliverables: [] };
 
+  const selectedPhotoCount = selectedSets.reduce((sum, s) => {
+    const qaSum = qaBySetId.get(s.setId);
+    return sum + (qaSum ? qaSum.exportableCount : 0);
+  }, 0);
+
   container.innerHTML = `
     <div class="card">
       <div class="section-header">
         <div>
-          <h2 class="section-title">Client Delivery Governance (Required for Client-Ready Release)</h2>
-          <p class="section-subtitle">Record the agreed Excel template, archive encryption method &amp; transfer channel. Unencrypted ZIPs are never marked client-ready.</p>
-        </div>
-        <span class="badge ${gov.confirmed && gov.encryptionMethod && gov.transferChannel ? 'badge-pass' : 'badge-warn'}">
-          ${gov.confirmed ? 'Governance Confirmed' : 'Pending Governance'}
-        </span>
-      </div>
-
-      <form id="form-governance" class="controls-grid" style="margin-top:0; align-items:end;">
-        <div>
-          <label class="field-label" for="gov-template">Agreed Excel Template</label>
-          <input id="gov-template" class="input input-sm" type="text" value="${esc(gov.excelTemplateName || 'Delivery_Manifest_v1.xlsx (2-Sheet Client Template)')}">
-        </div>
-        <div>
-          <label class="field-label" for="gov-enc">Archive Encryption Method</label>
-          <select id="gov-enc" class="select select-sm">
-            <option value="">-- Select Confirmed Method --</option>
-            ${ENCRYPTION_METHODS.map((m) => `<option value="${esc(m)}" ${gov.encryptionMethod === m ? 'selected' : ''}>${esc(m)}</option>`).join('')}
-          </select>
-        </div>
-        <div>
-          <label class="field-label" for="gov-channel">Agreed Transfer Channel</label>
-          <input id="gov-channel" class="input input-sm" type="text" placeholder="e.g., SFTP / Client S3 / Box" value="${esc(gov.transferChannel || '')}">
-        </div>
-        <div>
-          <label style="display:inline-flex; align-items:center; gap:7px; font-size:0.82rem; font-weight:600; min-height:38px;">
-            <input id="gov-confirmed" type="checkbox" ${gov.confirmed ? 'checked' : ''}>
-            Coordinator Confirmed
-          </label>
-          <button class="btn btn-primary btn-sm btn-block" type="submit">Save Governance</button>
-        </div>
-      </form>
-    </div>
-
-    <div class="card" style="margin-top: 14px;">
-      <div class="section-header">
-        <div>
-          <h2 class="section-title">Delivery Preflight &amp; Batch Export</h2>
-          <p class="section-subtitle">${preflight.deliverables.length} deliverable JPG(s) • ${preflight.blockers.length} blocker(s)</p>
+          <h2 class="section-title">Quick File Export &amp; Set Selection</h2>
+          <p class="section-subtitle">${selectedSets.length} Set(s) selected • ${selectedPhotoCount} deliverable .JPG(s) (auto-fetches cloud originals when needed)</p>
         </div>
         <div class="row-gap">
-          <button id="btn-select-ready-sets" class="btn btn-secondary btn-sm" type="button">Select Ready Sets</button>
+          <button id="btn-select-approved-sets" class="btn btn-pass btn-sm" type="button" ${approvedSetIds.length === 0 ? 'disabled' : ''}>Approved (${approvedSetIds.length})</button>
+          <button id="btn-select-ready-sets" class="btn btn-secondary btn-sm" type="button">Ready Sets</button>
           <button id="btn-select-all-sets" class="btn btn-secondary btn-sm" type="button">Select All</button>
         </div>
       </div>
 
-      ${state.sets.length === 0 ? '<p style="font-size:0.85rem; color:var(--ink-muted);">Create a Set before exporting.</p>' : `
+      ${state.sets.length === 0 ? '<p style="font-size:0.85rem; color:var(--ink-muted);">Create or pull a Set before exporting.</p>' : `
         <div class="stack-sm">
           ${state.sets.map((set) => {
             const v = validateSet(set, imgMap.get(set.setId) || [], conMap.get(set.setId) || []);
+            const qaSum = qaBySetId.get(set.setId);
             const checked = state.selectedExportSetIds.has(set.setId);
+            const badgeCls = set.isDraft
+              ? 'badge-info'
+              : (qaSum?.setApproved ? 'badge-pass' : (v.ready ? 'badge-pass' : 'badge-warn'));
+            const badgeLbl = set.isDraft
+              ? 'Draft'
+              : (qaSum?.setApproved ? 'Approved ✓' : (v.ready ? 'Ready' : (qaSum?.stageLabel || 'Blocked')));
             return `
-              <label style="display:flex; align-items:center; justify-content:space-between; gap:10px; padding:10px 12px; border:1px solid var(--border); border-radius:10px; cursor:pointer;">
+              <label style="display:flex; align-items:center; justify-content:space-between; gap:10px; padding:10px 12px; border:1px solid var(--border); border-radius:10px; cursor:pointer; background:var(--surface-subtle);">
                 <span style="display:flex; align-items:center; gap:10px; min-width:0;">
                   <input type="checkbox" data-export-set="${esc(set.setId)}" ${checked ? 'checked' : ''} ${set.isDraft ? 'disabled' : ''}>
-                  <span class="mono" style="font-weight:700; font-size:0.86rem; word-break:break-all;">${esc(v.folderName)}</span>
+                  <span style="min-width:0;">
+                    <span class="mono" style="display:block; font-weight:700; font-size:0.86rem; word-break:break-all;">${esc(v.folderName)}</span>
+                    <span style="font-size:0.73rem; color:var(--ink-secondary);">${qaSum ? `${qaSum.approvedCount}/${qaSum.totalPhotos} approved • ${qaSum.exportableCount} .JPG(s)` : ''}</span>
+                  </span>
                 </span>
-                <span class="badge ${set.isDraft ? 'badge-info' : (v.ready ? 'badge-pass' : 'badge-warn')}">
-                  ${set.isDraft ? 'Draft' : (v.ready ? 'Ready' : 'Blocked')}
-                </span>
+                <span class="badge ${badgeCls}">${esc(badgeLbl)}</span>
               </label>
             `;
           }).join('')}
         </div>
 
+        <div class="row-gap" style="margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--border);">
+          <button id="btn-quick-export-zip" class="btn btn-primary" type="button" ${selectedSets.length === 0 ? 'disabled' : ''}>
+            Download Selected Files (.zip)
+          </button>
+          <button id="btn-quick-export-xlsx" class="btn btn-secondary" type="button" ${selectedSets.length === 0 ? 'disabled' : ''}>
+            Download Excel Manifest (.xlsx)
+          </button>
+          <button id="btn-export-internal-report" class="btn btn-ghost btn-sm" type="button">Progress Report (.json)</button>
+        </div>
+
         ${preflight.blockers.length > 0 ? `
-          <div class="stack-sm" style="margin-top: 12px;">
-            <strong style="font-size:0.84rem; color:var(--danger);">Preflight Blockers (${preflight.blockers.length})</strong>
-            ${preflight.blockers.slice(0, 12).map((b) => `
-              <div class="blocker-item">
-                <div class="row-between">
-                  <div class="blocker-item-title">${esc(b.setId)} • ${esc(b.fileName)} (${esc(b.category)})</div>
-                  <button class="btn btn-secondary btn-sm" type="button" data-fix-blocker="${esc(b.setId)}">Open Set</button>
+          <details class="details-box" style="margin-top: 12px;">
+            <summary style="color:var(--danger); font-weight:700;">Delivery Preflight Blockers (${preflight.blockers.length})</summary>
+            <div class="stack-sm" style="margin-top: 8px;">
+              ${preflight.blockers.slice(0, 12).map((b) => `
+                <div class="blocker-item">
+                  <div class="row-between">
+                    <div class="blocker-item-title">${esc(b.setId)} • ${esc(b.fileName)} (${esc(b.category)})</div>
+                    <button class="btn btn-secondary btn-sm" type="button" data-fix-blocker="${esc(b.setId)}">Open Set</button>
+                  </div>
+                  <div class="blocker-item-fix">${esc(b.reason)} — <strong>Fix:</strong> ${esc(b.fixHint)}</div>
                 </div>
-                <div class="blocker-item-fix">${esc(b.reason)} — <strong>Fix:</strong> ${esc(b.fixHint)}</div>
+              `).join('')}
+            </div>
+          </details>
+        ` : ''}
+      `}
+    </div>
+
+    <details class="card details-box" style="margin-top: 14px;" ${preflight.governanceMissing.length > 0 ? '' : 'open'}>
+      <summary style="font-size:0.95rem; font-weight:700;">
+        Encrypted Client Delivery &amp; Governance
+        <span class="badge ${gov.confirmed && gov.encryptionMethod && gov.transferChannel ? 'badge-pass' : 'badge-warn'}" style="margin-left:8px;">
+          ${gov.confirmed ? 'Governance Confirmed' : 'Setup Governance'}
+        </span>
+      </summary>
+
+      <div style="margin-top: 12px;">
+        <p class="section-subtitle" style="margin-bottom:10px;">Required only for official password-encrypted Client-Ready releases (ZipCrypto in-app or desktop AES-256 staging).</p>
+        <form id="form-governance" class="controls-grid" style="margin-top:0; align-items:end;">
+          <div>
+            <label class="field-label" for="gov-template">Agreed Excel Template</label>
+            <input id="gov-template" class="input input-sm" type="text" value="${esc(gov.excelTemplateName || 'Delivery_Manifest_v1.xlsx (2-Sheet Client Template)')}">
+          </div>
+          <div>
+            <label class="field-label" for="gov-enc">Archive Encryption Method</label>
+            <select id="gov-enc" class="select select-sm">
+              <option value="">-- Select Confirmed Method --</option>
+              ${ENCRYPTION_METHODS.map((m) => `<option value="${esc(m)}" ${gov.encryptionMethod === m ? 'selected' : ''}>${esc(m)}</option>`).join('')}
+            </select>
+          </div>
+          <div>
+            <label class="field-label" for="gov-channel">Agreed Transfer Channel</label>
+            <input id="gov-channel" class="input input-sm" type="text" placeholder="e.g., SFTP / Client S3 / Box" value="${esc(gov.transferChannel || '')}">
+          </div>
+          <div>
+            <label style="display:inline-flex; align-items:center; gap:7px; font-size:0.82rem; font-weight:600; min-height:38px;">
+              <input id="gov-confirmed" type="checkbox" ${gov.confirmed ? 'checked' : ''}>
+              Coordinator Confirmed
+            </label>
+            <button class="btn btn-primary btn-sm btn-block" type="submit">Save Governance</button>
+          </div>
+        </form>
+
+        ${state.sets.length > 0 ? `
+          <div class="stack-md" style="margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--border);">
+            <div style="max-width: 360px;">
+              <label class="field-label" for="input-zip-password">Archive Password (Required for In-App ZipCrypto Client Delivery)</label>
+              <input id="input-zip-password" class="input input-sm" type="password" autocomplete="new-password" placeholder="Required for client-ready ZipCrypto package">
+            </div>
+            <div class="row-gap">
+              <button id="btn-export-client" class="btn btn-primary btn-sm" type="button">Export Verified Client Delivery (.zip)</button>
+              <button id="btn-export-staging" class="btn btn-warn btn-sm" type="button">Export Unencrypted Staging (.zip)</button>
+              <button id="btn-export-draft" class="btn btn-secondary btn-sm" type="button">Export Internal Draft (.zip)</button>
+              <button id="btn-export-xlsx" class="btn btn-secondary btn-sm" type="button">Export Delivery_Manifest.xlsx Only</button>
+            </div>
+          </div>
+        ` : ''}
+      </div>
+    </details>
+
+    <details class="card details-box" style="margin-top: 14px;" ${state.deliveryRevisions.length > 0 ? 'open' : ''}>
+      <summary style="font-size:0.95rem; font-weight:700;">Frozen Delivery Revisions (${state.deliveryRevisions.length})</summary>
+      <div style="margin-top: 10px;">
+        <p class="section-subtitle" style="margin-bottom:8px;">Verify desktop-encrypted AES-256 archives against staging revisions before marking client-ready</p>
+        ${state.deliveryRevisions.length === 0 ? '<p style="font-size:0.84rem; color:var(--ink-muted); margin:0;">No frozen revisions exported yet.</p>' : `
+          <div class="stack-sm">
+            ${state.deliveryRevisions.map((rev) => `
+              <div class="row-between" style="padding:10px 12px; border:1px solid var(--border); border-radius:10px;">
+                <div>
+                  <div class="mono" style="font-weight:700; font-size:0.86rem;">${esc(rev.revisionId)} • ${rev.jpegCount} JPGs • ${rev.consentCount} Consents</div>
+                  <div style="font-size:0.75rem; color:var(--ink-muted);">
+                    Mode: ${esc(rev.mode)} • Enc: ${esc(rev.encryptionMethod)} • Newly delivered: ${rev.newlyDeliveredCount} • ${esc(formatShortDate(rev.createdAt))}
+                  </div>
+                </div>
+                <div class="row-gap">
+                  <span class="badge ${rev.clientReady && rev.verifiedEncrypted ? 'badge-pass' : 'badge-warn'}">
+                    ${rev.clientReady && rev.verifiedEncrypted ? 'Client-Ready (Encrypted)' : 'Not Client-Ready'}
+                  </span>
+                  ${!rev.verifiedEncrypted && rev.mode === 'staging_unencrypted' ? `
+                    <button class="btn btn-secondary btn-sm" type="button" data-verify-desktop-zip="${esc(rev.revisionId)}">Verify Encrypted ZIP</button>
+                    <input type="file" accept=".zip" class="sr-only" data-verify-desktop-input="${esc(rev.revisionId)}">
+                  ` : ''}
+                </div>
               </div>
             `).join('')}
           </div>
-        ` : ''}
-
-        <div class="stack-md" style="margin-top: 14px;">
-          <div style="max-width: 360px;">
-            <label class="field-label" for="input-zip-password">Archive Password (Required for In-App ZipCrypto Client Delivery)</label>
-            <input id="input-zip-password" class="input input-sm" type="password" autocomplete="new-password" placeholder="Required for client-ready ZipCrypto package">
-          </div>
-          <div class="row-gap">
-            <button id="btn-export-client" class="btn btn-primary" type="button">Export Verified Client Delivery (.zip)</button>
-            <button id="btn-export-staging" class="btn btn-warn" type="button">Export Unencrypted Staging (.zip)</button>
-            <button id="btn-export-draft" class="btn btn-secondary" type="button">Export Internal Draft (.zip)</button>
-            <button id="btn-export-xlsx" class="btn btn-secondary" type="button">Export Delivery_Manifest.xlsx Only</button>
-            <button id="btn-export-internal-report" class="btn btn-secondary" type="button">Internal Progress Report (.json)</button>
-          </div>
-        </div>
-      `}
-    </div>
-
-    <div class="card" style="margin-top: 14px;">
-      <div class="section-header">
-        <div>
-          <h2 class="section-title">Frozen Delivery Revisions (${state.deliveryRevisions.length})</h2>
-          <p class="section-subtitle">Verify desktop-encrypted AES-256 archives against staging revisions before marking client-ready</p>
-        </div>
+        `}
       </div>
-      ${state.deliveryRevisions.length === 0 ? '<p style="font-size:0.84rem; color:var(--ink-muted); margin:0;">No frozen revisions exported yet.</p>' : `
-        <div class="stack-sm">
-          ${state.deliveryRevisions.map((rev) => `
-            <div class="row-between" style="padding:10px 12px; border:1px solid var(--border); border-radius:10px;">
-              <div>
-                <div class="mono" style="font-weight:700; font-size:0.86rem;">${esc(rev.revisionId)} • ${rev.jpegCount} JPGs • ${rev.consentCount} Consents</div>
-                <div style="font-size:0.75rem; color:var(--ink-muted);">
-                  Mode: ${esc(rev.mode)} • Enc: ${esc(rev.encryptionMethod)} • Newly delivered: ${rev.newlyDeliveredCount} • ${esc(formatShortDate(rev.createdAt))}
-                </div>
-              </div>
-              <div class="row-gap">
-                <span class="badge ${rev.clientReady && rev.verifiedEncrypted ? 'badge-pass' : 'badge-warn'}">
-                  ${rev.clientReady && rev.verifiedEncrypted ? 'Client-Ready (Encrypted)' : 'Not Client-Ready'}
-                </span>
-                ${!rev.verifiedEncrypted && rev.mode === 'staging_unencrypted' ? `
-                  <button class="btn btn-secondary btn-sm" type="button" data-verify-desktop-zip="${esc(rev.revisionId)}">Verify Encrypted ZIP</button>
-                  <input type="file" accept=".zip" class="sr-only" data-verify-desktop-input="${esc(rev.revisionId)}">
-                ` : ''}
-              </div>
-            </div>
-          `).join('')}
-        </div>
-      `}
-    </div>
+    </details>
 
-    <div class="card" style="margin-top: 14px;">
-      <div class="section-header">
-        <div>
-          <h2 class="section-title">Verified Full Batch Backup (Original Bytes + Hashes) &amp; Metadata Backup</h2>
-          <p class="section-subtitle">Full Batch Backup packages original raw JPG/HEIC bytes + SHA-256 manifest and verifies every hash upon restore.</p>
-        </div>
-      </div>
-      <div class="stack-sm">
+    <details class="card details-box" style="margin-top: 14px;">
+      <summary style="font-size:0.95rem; font-weight:700;">Full Batch Backup &amp; Restore (.zip / .json)</summary>
+      <div class="stack-sm" style="margin-top: 10px;">
+        <p class="section-subtitle" style="margin:0;">Full Batch Backup packages original raw JPG/HEIC bytes + SHA-256 manifest and verifies every hash upon restore.</p>
         <div class="row-gap">
           <button id="btn-full-backup-zip" class="btn btn-primary btn-sm" type="button">Download Verified Full Batch Backup (.zip)</button>
           <button id="btn-restore-full-zip" class="btn btn-secondary btn-sm" type="button">Restore &amp; Verify Full Backup (.zip)</button>
@@ -7904,7 +9424,7 @@ function renderDeliverySubtab(container) {
           </div>
         </div>
       </div>
-    </div>
+    </details>
   `;
 
   function buildPreflightForSets(setsSubset, iMap, govCfg) {
@@ -7940,6 +9460,12 @@ function renderDeliverySubtab(container) {
     });
   });
 
+  document.getElementById('btn-select-approved-sets')?.addEventListener('click', () => {
+    state.selectedExportSetIds.clear();
+    approvedSetIds.forEach((id) => state.selectedExportSetIds.add(id));
+    renderDeliverySubtab(container);
+  });
+
   document.getElementById('btn-select-ready-sets')?.addEventListener('click', () => {
     state.selectedExportSetIds.clear();
     for (const set of state.sets) {
@@ -7955,6 +9481,14 @@ function renderDeliverySubtab(container) {
       if (!set.isDraft) state.selectedExportSetIds.add(set.setId);
     }
     renderDeliverySubtab(container);
+  });
+
+  document.getElementById('btn-quick-export-zip')?.addEventListener('click', async (e) => {
+    await quickExportSetsFiles(selectedSets, { format: 'zip', label: `${selectedSets.length} Set(s)`, buttonEl: e.currentTarget });
+  });
+
+  document.getElementById('btn-quick-export-xlsx')?.addEventListener('click', async (e) => {
+    await quickExportSetsFiles(selectedSets, { format: 'xlsx', label: `${selectedSets.length} Set(s)`, buttonEl: e.currentTarget });
   });
 
   const runPackageExport = async (mode, btn = null) => {
@@ -7974,11 +9508,18 @@ function renderDeliverySubtab(container) {
       const password = document.getElementById('input-zip-password')?.value || '';
       const setIds = new Set(selectedSets.map((s) => s.setId));
       const targetImgs = state.images.filter((i) => setIds.has(i.setId));
-      const imageIds = targetImgs.map((i) => i.id);
-      const [rawBuffersByImageId, heicOriginalsByImageId] = await Promise.all([
-        db.getRawFilesMap(imageIds),
-        db.getHeicOriginalsMap(imageIds)
-      ]);
+      const { rawBuffersByImageId, heicOriginalsByImageId } = await collectRawFilesForExport(
+        targetImgs,
+        {
+          onProgress: ({ current, total, fileName }) => {
+            updateGlobalLoading({
+              current,
+              total: Math.max(1, total),
+              detail: `Fetching cloud original: ${fileName}`
+            });
+          }
+        }
+      );
       updateGlobalLoading({ current: Math.max(1, Math.floor(selectedSets.length / 2)), total: selectedSets.length, detail: 'Packaging delivery ZIP & manifest…' });
 
       const res = buildGovernedDeliveryPackage({
@@ -8233,16 +9774,57 @@ function runPreflightWrapper(setsSubset, imgMap, gov) {
 
 function renderSupabaseSubtab(container) {
   const cfg = state.meta?.supabaseConfig || { url: '', anonKey: '', workspaceId: 'default' };
+  const policy = getSupabaseStoragePolicy();
+  const sq = getEffectiveStorageQuota();
   const testRes = state.supabaseTestResult;
+  const cardStateCls = sq.isFull ? 'is-blocked' : (sq.isNearFull ? 'is-warn' : '');
+  const badgeStateCls = sq.isFull
+    ? 'badge-danger'
+    : (sq.isNearFull ? 'badge-warn' : (sq.configured ? 'badge-pass' : 'badge-neutral'));
+  const statusLabel = sq.isFull
+    ? 'Full — Uploads Stopped'
+    : (sq.isNearFull ? `Nearly Full (${sq.usedPct}%)` : (sq.configured ? `Healthy (${sq.usedPct}%)` : 'Not Configured'));
 
   container.innerHTML = `
     <div class="card">
       <div class="section-header">
         <div>
           <h2 class="section-title">Supabase Cloud Sync &amp; Team Database</h2>
-          <p class="section-subtitle">Zero-dependency REST/Storage sync. Offline IndexedDB stays primary; sync when online.</p>
+          <p class="section-subtitle">Cloud workspace sync for Set metadata, QA decisions, and original files.</p>
         </div>
         ${testRes ? `<span class="badge ${testRes.ok ? 'badge-pass' : 'badge-warn'}">${esc(testRes.status)}</span>` : ''}
+      </div>
+
+      <div id="supa-storage-card" class="storage-card-box ${cardStateCls}">
+        <div class="row-between" style="gap:8px;">
+          <div style="min-width:0;">
+            <div class="row-gap" style="gap:6px; align-items:center;">
+              <strong style="font-size:0.88rem;">Supabase Storage Capacity</strong>
+              <span id="supa-storage-badge" class="badge ${badgeStateCls}">${esc(statusLabel)}</span>
+            </div>
+            <div style="font-size:0.79rem; color:var(--ink-secondary); margin-top:4px;">
+              ${sq.configured
+                ? `<strong>${esc(formatBytes(sq.effectiveUsedBytes))}</strong> of <strong>${esc(formatBytes(sq.limitBytes))}</strong> (${sq.usedPct}%)${sq.pendingLocalBytes > 0 ? ` • ${esc(formatBytes(sq.usedBytes))} cloud + ${esc(formatBytes(sq.pendingLocalBytes))} pending local` : ''}`
+                : 'Save a Supabase URL & Anon Key below to monitor storage capacity.'}
+            </div>
+            ${sq.configured ? `
+              <div style="font-size:0.75rem; color:var(--ink-muted); margin-top:2px;">
+                ${esc(formatBytes(sq.remainingBeforeBlockBytes))} left before auto-stop (${sq.blockPct}% limit) • Warn at ${sq.warnPct}% • ${sq.objectCount} object(s) (${esc(sq.source)})
+              </div>
+            ` : ''}
+          </div>
+          <button id="btn-supa-check-storage" class="btn btn-secondary btn-sm" type="button" ${!sq.configured || state.storageCheckInFlight ? 'disabled' : ''}>
+            ${state.storageCheckInFlight ? 'Checking…' : 'Check Storage Usage'}
+          </button>
+        </div>
+        <div class="storage-meter-track" aria-hidden="true">
+          <div class="storage-meter-fill ${cardStateCls}" style="width: ${sq.configured ? Math.min(100, sq.usedPct) : 0}%;"></div>
+        </div>
+        ${sq.reason ? `
+          <div style="margin-top:8px; font-size:0.79rem; font-weight:700; color:${sq.isFull ? '#991B1B' : '#92400E'};">
+            ${esc(sq.reason)}
+          </div>
+        ` : ''}
       </div>
 
       ${testRes ? `
@@ -8265,13 +9847,17 @@ function renderSupabaseSubtab(container) {
             <label class="field-label" for="supa-ws">Team Workspace ID</label>
             <input id="supa-ws" class="input input-sm mono" type="text" value="${esc(cfg.workspaceId || 'default')}">
           </div>
+          <div>
+            <label class="field-label" for="supa-limit-mb">Storage Limit (MB)</label>
+            <input id="supa-limit-mb" class="input input-sm mono" type="number" min="0.0001" step="any" placeholder="${DEFAULT_SUPABASE_STORAGE_LIMIT_MB}" value="${esc(String(cfg.storageLimitMb || policy.storageLimitMb || DEFAULT_SUPABASE_STORAGE_LIMIT_MB))}">
+          </div>
         </div>
 
         <div class="row-gap">
           <button class="btn btn-secondary btn-sm" type="submit">Save Credentials Locally</button>
           <button id="btn-supa-test" class="btn btn-secondary btn-sm" type="button">Test Supabase Connection</button>
           <button id="btn-supa-push" class="btn btn-primary btn-sm" type="button">Push Workspace Metadata</button>
-          <button id="btn-supa-push-raw" class="btn btn-primary btn-sm" type="button">Push + Upload Raw Originals</button>
+          <button id="btn-supa-push-raw" class="btn btn-primary btn-sm" type="button" ${sq.isFull ? 'disabled' : ''}>Push + Upload Raw Originals</button>
           <button id="btn-supa-pull" class="btn btn-secondary btn-sm" type="button">Pull Coordinator State</button>
         </div>
       </form>
@@ -8283,20 +9869,51 @@ function renderSupabaseSubtab(container) {
   `;
 
   const saveCfg = async () => {
+    const rawLimit = Number(document.getElementById('supa-limit-mb')?.value);
     const nextCfg = {
       url: document.getElementById('supa-url').value.trim(),
       anonKey: document.getElementById('supa-key').value.trim(),
-      workspaceId: document.getElementById('supa-ws').value.trim() || 'default'
+      workspaceId: document.getElementById('supa-ws').value.trim() || 'default',
+      ...(Number.isFinite(rawLimit) && rawLimit > 0 ? { storageLimitMb: rawLimit } : {})
     };
     await db.setMetaKey('supabaseConfig', nextCfg);
+    state.storageServerFull = false;
     await refreshData();
+    updateStorageQuotaBanner();
     return nextCfg;
   };
 
   document.getElementById('form-supabase-cfg')?.addEventListener('submit', async (e) => {
     e.preventDefault();
-    await saveCfg();
-    showToast('Supabase config saved locally.', 'pass');
+    const c = await saveCfg();
+    if (c.url && c.anonKey) {
+      await refreshSupabaseStorageStatus({ force: true, silent: true });
+    }
+    showToast('Supabase config & storage threshold saved locally.', 'pass');
+    renderSupabaseSubtab(container);
+  });
+
+  document.getElementById('btn-supa-check-storage')?.addEventListener('click', async (e) => {
+    const btn = e.currentTarget;
+    const done = setButtonLoading(btn, 'Checking…');
+    try {
+      await saveCfg();
+      const res = await refreshSupabaseStorageStatus({ force: true, silent: false });
+      if (res?.configured) {
+        showToast(
+          res.isFull
+            ? res.reason
+            : (res.isNearFull
+                ? res.reason
+                : `Storage healthy: ${formatBytes(res.effectiveUsedBytes)} / ${formatBytes(res.limitBytes)} (${res.usedPct}%).`),
+          res.isFull ? 'danger' : (res.isNearFull ? 'warn' : 'pass'),
+          4500
+        );
+      }
+      renderSupabaseSubtab(container);
+    } finally {
+      done();
+    }
   });
 
   const supaTestBtn = document.getElementById('btn-supa-test');
@@ -8305,6 +9922,9 @@ function renderSupabaseSubtab(container) {
     try {
       const c = await saveCfg();
       state.supabaseTestResult = await testSupabaseConnection(c);
+      if (c.url && c.anonKey) {
+        await refreshSupabaseStorageStatus({ force: true, silent: true });
+      }
       renderSupabaseSubtab(container);
     } finally {
       done();
@@ -8315,6 +9935,26 @@ function renderSupabaseSubtab(container) {
   const supaPushRawBtn = document.getElementById('btn-supa-push-raw');
   const doPush = async (uploadOriginals, btn = null) => {
     const c = await saveCfg();
+    const rawMap = uploadOriginals
+      ? await db.getRawFilesMap(state.images.map((i) => i.id))
+      : new Map();
+    let preQuota = null;
+
+    if (uploadOriginals) {
+      const batchUploadImgs = state.images.filter(
+        (i) => i && !isImageSuperseded(i) && !i.isTestFixture && rawMap.has(i.id) && !i.storagePath
+      );
+      const batchIncomingBytes = batchUploadImgs.reduce((sum, im) => sum + (Number(im.byteLength) || 0), 0);
+      const excludeIds = new Set(batchUploadImgs.map((im) => im.id));
+      preQuota = getEffectiveStorageQuota({ incomingBytes: batchIncomingBytes, excludePendingIds: excludeIds });
+      if (preQuota.uploadBlocked) {
+        updateStorageQuotaBanner();
+        showToast(preQuota.reason || 'Supabase storage is full — uploading more images has been stopped.', 'danger', 5500);
+        renderSupabaseSubtab(container);
+        return;
+      }
+    }
+
     const done = setButtonLoading(btn, uploadOriginals ? 'Pushing Originals…' : 'Pushing Metadata…');
     startGlobalLoading({
       kind: 'upload',
@@ -8324,9 +9964,6 @@ function renderSupabaseSubtab(container) {
       detail: 'Preparing sync…'
     });
     try {
-      const rawMap = uploadOriginals
-        ? await db.getRawFilesMap(state.images.map((i) => i.id))
-        : new Map();
       const res = await pushWorkspaceToSupabase({
         ...c,
         campaign: state.meta?.campaign,
@@ -8345,6 +9982,7 @@ function renderSupabaseSubtab(container) {
         uploadOriginals,
         uploadThumbnails: uploadOriginals,
         uploadConsents: uploadOriginals,
+        storageStatus: preQuota,
         onProgress: ({ phase, current, total, phaseCurrent, phaseTotal, label }) => {
           const msg = phase === 'originals'
             ? `Uploading original ${phaseCurrent}/${phaseTotal}: ${label}`
@@ -8360,10 +9998,17 @@ function renderSupabaseSubtab(container) {
           });
         }
       });
+      if (uploadOriginals) {
+        await refreshSupabaseStorageStatus({ force: true, silent: true });
+      }
       showToast(`Synced ${res.pushedSets} Sets & ${res.pushedImages} images to Supabase (${res.storageUploaded} binaries uploaded).`, 'pass', 4500);
       renderSupabaseSubtab(container);
     } catch (err) {
-      showToast(err.message, 'danger', 5000);
+      if (err?.code === 'SUPABASE_STORAGE_FULL' || err?.storageFull) {
+        markSupabaseStorageFull(err.message);
+        renderSupabaseSubtab(container);
+      }
+      showToast(err.message, 'danger', 5500);
     } finally {
       finishGlobalLoading();
       done();
@@ -8388,6 +10033,7 @@ function renderSupabaseSubtab(container) {
       const pulled = await pullWorkspaceFromSupabase(c);
       await db.applySupabasePull(pulled);
       await refreshData();
+      await refreshSupabaseStorageStatus({ force: true, silent: true });
       showToast(`Pulled ${pulled.sets.length} Sets & ${pulled.images.length} photo(s) from Supabase.`, 'pass');
       renderSupabaseSubtab(container);
       hydrateMissingRemoteThumbnails(state.images);
@@ -8401,7 +10047,7 @@ function renderSupabaseSubtab(container) {
 }
 
 /* ============================================================================
- * MODALS: PHOTO GUIDE, OFFLINE DIAGNOSTICS, EDIT SET, CONSENT, SETTINGS
+ * MODALS: PHOTO GUIDE, EDIT SET, CONSENT, SETTINGS
  * ========================================================================== */
 function openShootingGuideModal(opts = {}) {
   let activeType = opts.selectedImageType || 'Sharp';
@@ -8421,56 +10067,6 @@ function openShootingGuideModal(opts = {}) {
     });
   };
   renderGuide();
-}
-
-async function openOfflineDiagnosticsModal() {
-  await refreshOfflineStatus();
-  const cap = state.offlineStatus;
-  const est = await db.getStorageEstimate();
-
-  openModal(`
-    <div class="section-header">
-      <div>
-        <h2 class="section-title">Offline &amp; Origin Diagnostics</h2>
-        <p class="section-subtitle mono">${esc(cap.origin)}</p>
-      </div>
-      <button id="btn-close-modal" class="btn btn-ghost btn-sm" type="button">Close</button>
-    </div>
-
-    <div class="stack-md">
-      <div style="padding:12px; border-radius:11px; background:${cap.verifiedOffline ? 'var(--pass-soft)' : 'var(--warn-soft)'}; color:${cap.verifiedOffline ? 'var(--pass)' : '#92400E'};">
-        <strong>Status: ${esc(cap.statusLabel)}</strong>
-        <p style="margin:6px 0 0; font-size:0.82rem;">${esc(cap.guidance)}</p>
-      </div>
-
-      <div class="checklist">
-        <div class="check-item ${cap.isSecureContext ? 'is-pass' : 'is-fail'}">
-          <span class="check-dot">${cap.isSecureContext ? '✓' : '!'}</span>
-          <div><div class="check-label">Secure Context (HTTPS / localhost)</div><div class="check-detail">${cap.isSecureContext ? 'Yes' : 'No (LAN HTTP)'}</div></div>
-        </div>
-        <div class="check-item ${cap.swActive ? 'is-pass' : 'is-fail'}">
-          <span class="check-dot">${cap.swActive ? '✓' : '!'}</span>
-          <div><div class="check-label">Service Worker Active</div><div class="check-detail">${cap.swActive ? 'Active & controlling page' : 'Inactive / blocked'}</div></div>
-        </div>
-        <div class="check-item ${cap.cachedShellCount >= cap.requiredShellCount ? 'is-pass' : 'is-fail'}">
-          <span class="check-dot">${cap.cachedShellCount >= cap.requiredShellCount ? '✓' : '!'}</span>
-          <div><div class="check-label">Verified App Shell Cache</div><div class="check-detail">${cap.cachedShellCount} / ${cap.requiredShellCount} core shell assets cached</div></div>
-        </div>
-        <div class="check-item ${cap.idbSupported ? 'is-pass' : 'is-fail'}">
-          <span class="check-dot">${cap.idbSupported ? '✓' : '!'}</span>
-          <div>
-            <div class="check-label">IndexedDB Storage</div>
-            <div class="check-detail">${est?.usage !== undefined ? `${formatBytes(est.usage)} of ${formatBytes(est.quota || 0)}` : 'Supported'}</div>
-          </div>
-        </div>
-      </div>
-
-      <div style="padding:11px 12px; border-radius:10px; border:1px solid var(--border); background:var(--surface-subtle); font-size:0.81rem;">
-        <strong>Origin Isolation Warning:</strong> Browser IndexedDB data stored on <span class="mono">http://&lt;LAN-IP&gt;:8080</span> is isolated from <span class="mono">https://photo.acesintelligence.xyz</span>. Always download a <strong>Verified Full Batch Backup (.zip)</strong> or push to Supabase before switching origins!
-      </div>
-    </div>
-  `);
-  document.getElementById('btn-close-modal')?.addEventListener('click', closeModal);
 }
 
 function openEditSetModal(set, { allowDelete = false } = {}) {
@@ -9234,9 +10830,15 @@ function openEndSessionModal() {
   }
 
   const isAdmin = getRole() === 'admin';
+  const closeInfo = inspectSessionForClose(active, state.sets, state.images);
+  const {
+    sessionSets,
+    sessionImages,
+    emptySetIds,
+    canDiscardWithoutSaving,
+    hasEmptySetsToTrim
+  } = closeInfo;
   const sessionSetIds = new Set(active.setIds || []);
-  const sessionSets = state.sets.filter((s) => sessionSetIds.has(s.setId));
-  const sessionImages = state.images.filter((i) => sessionSetIds.has(i.setId) && !isImageSuperseded(i));
   const sessionConsents = state.consents.filter(
     (c) => sessionSetIds.has(c.setId) || (Array.isArray(c.setIds) && c.setIds.some((sid) => sessionSetIds.has(sid)))
   );
@@ -9244,12 +10846,11 @@ function openEndSessionModal() {
   const elapsed = formatSessionElapsed(active.startedAt);
   const supaCfg = state.meta?.supabaseConfig || {};
   const hasSupa = Boolean(supaCfg.url && supaCfg.anonKey);
-  const canSaveOfflineBtn = isAdmin || !hasSupa || !navigator.onLine;
 
   openModal(`
     <div class="section-header">
       <div>
-        <h2 class="section-title">${isAdmin ? 'End Collection Session &amp; Submit for QA' : 'Finish Capture Session &amp; Sync'}</h2>
+        <h2 class="section-title">${canDiscardWithoutSaving ? 'End Empty Session' : (isAdmin ? 'End Collection Session &amp; Submit for QA' : 'Finish Capture Session &amp; Sync')}</h2>
         <p class="section-subtitle">${esc(active.collectorId)} • ${esc(active.deviceId)} • Started ${esc(formatShortDate(active.startedAt))}</p>
       </div>
       <button id="btn-close-modal" class="btn btn-ghost btn-sm" type="button">Close</button>
@@ -9266,7 +10867,7 @@ function openEndSessionModal() {
       </div>
       <div class="stat-tile">
         <div class="stat-tile-num">${sessionImages.length}</div>
-        <div class="stat-tile-label">Photos Imported</div>
+        <div class="stat-tile-label">Photos Uploaded</div>
       </div>
       <div class="stat-tile">
         <div class="stat-tile-num">${exifOk}/${sessionImages.length}</div>
@@ -9274,22 +10875,40 @@ function openEndSessionModal() {
       </div>
     </div>
 
-    <div style="margin-top: 12px; padding: 11px 12px; border-radius: 11px; background: ${hasSupa && navigator.onLine ? 'var(--accent-soft)' : 'var(--warn-soft)'}; color: ${hasSupa && navigator.onLine ? '#1E3A8A' : '#92400E'}; font-size: 0.8rem;">
-      <strong>${isAdmin ? 'Automatic QA Review Upload:' : 'Cloud QA Sync:'}</strong>
-      Ending this session marks session images as <span class="mono">Awaiting QA</span> and uploads Set metadata, untouched originals, and ${sessionConsents.length} consent form(s)${hasSupa ? (navigator.onLine ? ' to cloud review.' : ' (offline right now — will queue and auto-retry when back online).') : ' (cloud sync not configured — will save locally until synced).' }
-    </div>
+    ${canDiscardWithoutSaving ? `
+      <div style="margin-top: 12px; padding: 11px 12px; border-radius: 11px; background: var(--warn-soft); color: #92400E; font-size: 0.81rem;">
+        <strong>No images uploaded in this session:</strong>
+        ${emptySetIds.length > 0
+          ? `Ending without saving will discard ${emptySetIds.length} empty Set (${esc(emptySetIds.join(', '))}) so no blank Set clutters your workspace.`
+          : 'You can end this session cleanly right now without saving any Set.'}
+      </div>
+    ` : `
+      <div style="margin-top: 12px; padding: 11px 12px; border-radius: 11px; background: ${hasSupa && navigator.onLine ? 'var(--accent-soft)' : 'var(--warn-soft)'}; color: ${hasSupa && navigator.onLine ? '#1E3A8A' : '#92400E'}; font-size: 0.8rem;">
+        <strong>${isAdmin ? 'Automatic QA Review Upload:' : 'Cloud QA Sync:'}</strong>
+        Ending this session marks session images as <span class="mono">Awaiting QA</span> and uploads Set metadata, untouched originals, and ${sessionConsents.length} consent form(s)${hasSupa ? (navigator.onLine ? ' to cloud review.' : ' (no active connection right now — will retry automatically once connected).') : ' (cloud sync not configured — check cloud settings).'}
+      </div>
+      ${hasEmptySetsToTrim ? `
+        <label style="display:flex; align-items:center; gap:8px; margin-top:10px; padding:9px 11px; border-radius:10px; background:var(--surface-subtle); border:1px solid var(--border); font-size:0.8rem; font-weight:600;">
+          <input id="chk-discard-empty-sets" type="checkbox" checked>
+          <span>Discard ${emptySetIds.length} empty Set(s) with 0 uploaded photos (${esc(emptySetIds.join(', '))})</span>
+        </label>
+      ` : ''}
+    `}
 
     <div class="stack-sm" style="margin-top: 14px;">
       ${isAdmin ? `
         <div class="row-gap">
-          <button id="btn-end-open-supa" class="btn btn-secondary btn-sm" type="button">Supabase Settings</button>
-          <button id="btn-end-open-export" class="btn btn-secondary btn-sm" type="button">Delivery &amp; Backups</button>
+          <button id="btn-end-open-supa" class="btn btn-secondary btn-sm" type="button">Cloud Sync</button>
+          <button id="btn-end-open-export" class="btn btn-secondary btn-sm" type="button">Export &amp; Delivery</button>
         </div>
       ` : ''}
       <div class="row-gap" style="justify-content: flex-end; margin-top: 10px; padding-top: 10px; border-top: 1px solid var(--border);">
         <button id="btn-keep-session" class="btn btn-secondary" type="button">Keep Running</button>
-        ${canSaveOfflineBtn ? `<button id="btn-finish-session" class="btn btn-secondary" type="button">${isAdmin ? 'End Locally Only' : 'Save Offline Only'}</button>` : ''}
-        <button id="btn-finish-upload-session" class="btn btn-primary" type="button">${isAdmin ? 'Finish &amp; Upload for QA Review' : 'Finish Session &amp; Sync'}</button>
+        ${canDiscardWithoutSaving ? `
+          <button id="btn-discard-empty-session" class="btn btn-danger" type="button">End Session (No Set Saved)</button>
+        ` : `
+          <button id="btn-finish-upload-session" class="btn btn-primary" type="button">${isAdmin ? 'Finish &amp; Upload for QA Review' : 'Finish Session &amp; Sync'}</button>
+        `}
       </div>
     </div>
   `);
@@ -9309,12 +10928,49 @@ function openEndSessionModal() {
     });
   }
 
-  const archiveSessionLocally = async (initialUploadStatus = 'Local Only') => {
+  const discardEmptyBtn = document.getElementById('btn-discard-empty-session');
+  discardEmptyBtn?.addEventListener('click', async () => {
+    const done = setButtonLoading(discardEmptyBtn, 'Ending…');
+    try {
+      if (emptySetIds.length > 0) {
+        await db.discardEmptySessionSets(emptySetIds);
+        for (const sid of emptySetIds) {
+          state.selectedExportSetIds.delete(sid);
+          state.selectedQaSetIds.delete(sid);
+          if (state.activeSetId === sid) state.activeSetId = null;
+        }
+      }
+      await db.setMetaKey('activeSession', null);
+      await refreshData();
+      closeModal();
+      showToast('Session ended — no empty Set was saved.', 'info', 3500);
+      setActiveTab(isAdmin ? 'dashboard' : 'capture');
+    } catch (err) {
+      done();
+      showToast(err.message, 'danger');
+    }
+  });
+
+  const archiveSessionLocally = async (initialUploadStatus = 'Syncing') => {
+    const trimEmpty = !canDiscardWithoutSaving && hasEmptySetsToTrim && Boolean(document.getElementById('chk-discard-empty-sets')?.checked);
+    let keptSetIds = [...(active.setIds || [])];
+    if (trimEmpty && emptySetIds.length > 0) {
+      await db.discardEmptySessionSets(emptySetIds);
+      const discardedSet = new Set(emptySetIds);
+      keptSetIds = keptSetIds.filter((sid) => !discardedSet.has(sid));
+      for (const sid of emptySetIds) {
+        state.selectedExportSetIds.delete(sid);
+        state.selectedQaSetIds.delete(sid);
+        if (state.activeSetId === sid) state.activeSetId = null;
+      }
+    }
+
     const endedAt = new Date().toISOString();
     const record = {
       ...active,
+      setIds: keptSetIds,
       endedAt,
-      setCount: sessionSets.length,
+      setCount: keptSetIds.length,
       imageCount: sessionImages.length,
       exifOkCount: exifOk,
       uploadedForQa: false,
@@ -9328,20 +10984,6 @@ function openEndSessionModal() {
     await refreshData();
     return record;
   };
-
-  const finishOfflineBtn = document.getElementById('btn-finish-session');
-  finishOfflineBtn?.addEventListener('click', async () => {
-    const done = setButtonLoading(finishOfflineBtn, 'Closing…');
-    try {
-      await archiveSessionLocally('Local Only');
-      closeModal();
-      showToast(`Session closed locally (${sessionSets.length} Sets, ${sessionImages.length} photos).`, 'info');
-      setActiveTab(isAdmin ? 'dashboard' : 'capture');
-    } catch (err) {
-      done();
-      showToast(err.message, 'danger');
-    }
-  });
 
   const finishUploadBtn = document.getElementById('btn-finish-upload-session');
   finishUploadBtn?.addEventListener('click', async () => {
@@ -9376,10 +11018,16 @@ function openEndSessionModal() {
  * APP BOOTSTRAP
  * ========================================================================== */
 async function init() {
+  document.getElementById('btn-offline-status')?.remove();
   if ('serviceWorker' in navigator && window.isSecureContext) {
-    navigator.serviceWorker.register('./sw.js').then(() => {
-      setTimeout(refreshOfflineStatus, 800);
-    }).catch(() => {});
+    navigator.serviceWorker.getRegistrations?.()
+      .then((regs) => Promise.all(regs.map((r) => r.unregister())))
+      .catch(() => {});
+  }
+  if (typeof caches !== 'undefined' && caches?.keys) {
+    caches.keys()
+      .then((keys) => Promise.all(keys.map((k) => caches.delete(k))))
+      .catch(() => {});
   }
 
   document.getElementById('btn-dismiss-preflight')?.addEventListener('click', async () => {
@@ -9390,8 +11038,7 @@ async function init() {
 
   headerSessionBtn?.addEventListener('click', () => {
     if (state.meta?.activeSession) {
-      if (state.tab !== 'capture') setActiveTab('capture');
-      else openEndSessionModal();
+      openEndSessionModal();
     } else {
       setActiveTab('capture');
     }
@@ -9406,28 +11053,27 @@ async function init() {
   adminPreviewToggleBtn?.addEventListener('click', () => {
     state.adminPreviewAsCollector = true;
     state.activeSetId = null;
+    state.selectedPhotoIds.clear();
     setActiveTab('capture');
     showToast('Switched to Employee View preview.', 'info', 2500);
   });
   document.getElementById('btn-exit-collector-preview')?.addEventListener('click', () => {
     state.adminPreviewAsCollector = false;
     state.activeSetId = null;
+    state.selectedPhotoIds.clear();
     setActiveTab('dashboard');
   });
-  offlineBtn?.addEventListener('click', openOfflineDiagnosticsModal);
 
   modalBackdrop?.addEventListener('click', (e) => {
     if (e.target === modalBackdrop) closeModal();
   });
 
   window.addEventListener('online', () => {
-    refreshOfflineStatus();
     if (isWorkspaceAuthenticated(state.adminAuth)) {
       retryPendingQaUploads({ silent: true });
       hydrateMissingRemoteThumbnails(state.images);
     }
   });
-  window.addEventListener('offline', refreshOfflineStatus);
 
   await refreshData();
   if (state.meta?.defaultDeviceId && state.devices.some((d) => d.deviceId === state.meta.defaultDeviceId)) {
@@ -9442,6 +11088,9 @@ async function init() {
     state.geminiModel = pub.geminiModel || 'gemini-3.5-flash-lite';
     state.workspaceDomain = pub.workspaceDomain || WORKSPACE_DOMAIN;
     state.workspacePasswordRequired = Boolean(pub.workspacePasswordRequired);
+    if (Number(pub.storageLimitMb) > 0) state.serverStorageLimitMb = Number(pub.storageLimitMb);
+    if (Number(pub.storageWarnPct) > 0) state.serverStorageWarnPct = Number(pub.storageWarnPct);
+    if (Number(pub.storageBlockPct) > 0) state.serverStorageBlockPct = Number(pub.storageBlockPct);
     if ((!curSupa.url || !curSupa.anonKey) && pub.url && pub.anonKey) {
       await db.setMetaKey('supabaseConfig', { ...curSupa, url: pub.url, anonKey: pub.anonKey });
       await refreshData();
@@ -9462,10 +11111,14 @@ async function init() {
   state.tab = getEffectiveRole(state.adminAuth, state.adminPreviewAsCollector) === 'admin' ? 'dashboard' : 'capture';
   updateAdminHeaderUi();
 
-  await refreshOfflineStatus();
   render();
 
+  const supaCfgNow = state.meta?.supabaseConfig || {};
+  const hasSupaNow = Boolean(supaCfgNow.url && supaCfgNow.anonKey);
   if (navigator.onLine && isWorkspaceAuthenticated(state.adminAuth)) {
+    if (hasSupaNow) {
+      refreshSupabaseStorageStatus({ force: true, silent: true });
+    }
     if (isAdminUser(state.adminAuth)) {
       pullFromSupabaseAndHydrate({ silent: true });
     } else {

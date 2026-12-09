@@ -1,11 +1,22 @@
 // Zero-dependency Supabase PostgREST & Storage REST client using native fetch().
 
+export const DEFAULT_SUPABASE_STORAGE_LIMIT_MB = 1024;
+export const DEFAULT_STORAGE_WARN_PCT = 80;
+export const DEFAULT_STORAGE_BLOCK_PCT = 95;
+
 export async function fetchPublicVercelConfig() {
   try {
     const res = await fetch('./api/config', { cache: 'no-store' });
     if (!res.ok) return null;
     const data = await res.json();
     if (data) {
+      const limitRaw = Number(data.supabaseStorageLimitMb);
+      const warnRaw = Number(data.supabaseStorageWarnPct);
+      const blockRaw = Number(data.supabaseStorageBlockPct);
+      const storageWarnPct = Number.isFinite(warnRaw) ? Math.min(98, Math.max(1, warnRaw)) : DEFAULT_STORAGE_WARN_PCT;
+      const storageBlockPct = Number.isFinite(blockRaw)
+        ? Math.min(100, Math.max(storageWarnPct + 1, blockRaw))
+        : Math.min(100, Math.max(storageWarnPct + 1, DEFAULT_STORAGE_BLOCK_PCT));
       return {
         url: data.supabaseUrl ? String(data.supabaseUrl).replace(/\/+$/, '') : '',
         anonKey: data.supabaseAnonKey ? String(data.supabaseAnonKey) : '',
@@ -13,6 +24,9 @@ export async function fetchPublicVercelConfig() {
         geminiModel: data.geminiModel || 'gemini-3.5-flash-lite',
         workspaceDomain: data.workspaceDomain || 'acesintelligence.xyz',
         workspacePasswordRequired: Boolean(data.workspacePasswordRequired),
+        storageLimitMb: Number.isFinite(limitRaw) && limitRaw > 0 ? limitRaw : DEFAULT_SUPABASE_STORAGE_LIMIT_MB,
+        storageWarnPct,
+        storageBlockPct,
         source: 'vercel-env'
       };
     }
@@ -20,6 +34,306 @@ export async function fetchPublicVercelConfig() {
   } catch {
     return null;
   }
+}
+
+export function isSupabaseStorageQuotaError(status, responseText = '') {
+  const code = Number(status) || 0;
+  const text = String(responseText || '');
+  if (code === 507 || code === 402) return true;
+  if (code === 413 && /quota|storage|limit|space|exceeded|plan|billing|capacity/i.test(text)) {
+    return true;
+  }
+  if (
+    code >= 400 &&
+    /storage\s*(quota|limit|full|capacity)|quota\s*(exceeded|limit|reached|full)|exceeded.*(storage|quota|limit)|insufficient\s*storage|out\s*of\s*(storage|space)|billing.*storage/i.test(
+      text
+    )
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function formatMbShort(bytes) {
+  const n = Math.max(0, Number(bytes) || 0);
+  if (n >= 1024 * 1024 * 1024) return `${(n / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+  if (n >= 1024 * 1024) return `${(n / (1024 * 1024)).toFixed(1)} MB`;
+  if (n >= 1024) return `${(n / 1024).toFixed(0)} KB`;
+  return `${n} B`;
+}
+
+export function evaluateSupabaseStorageQuota({
+  usedBytes = 0,
+  limitBytes = DEFAULT_SUPABASE_STORAGE_LIMIT_MB * 1024 * 1024,
+  incomingBytes = 0,
+  pendingLocalBytes = 0,
+  warnPct = DEFAULT_STORAGE_WARN_PCT,
+  blockPct = DEFAULT_STORAGE_BLOCK_PCT,
+  serverReportedFull = false,
+  configured = true,
+  objectCount = 0,
+  source = 'storage-list',
+  checkedAt = null,
+  error = null
+} = {}) {
+  const safeWarnPct = Number.isFinite(Number(warnPct)) ? Math.min(98, Math.max(1, Number(warnPct))) : DEFAULT_STORAGE_WARN_PCT;
+  const safeBlockPct = Number.isFinite(Number(blockPct))
+    ? Math.min(100, Math.max(safeWarnPct + 1, Number(blockPct)))
+    : Math.min(100, Math.max(safeWarnPct + 1, DEFAULT_STORAGE_BLOCK_PCT));
+  const safeLimitBytes = Math.max(1024, Number(limitBytes) || DEFAULT_SUPABASE_STORAGE_LIMIT_MB * 1024 * 1024);
+  const cloudUsedBytes = Math.max(0, Number(usedBytes) || 0);
+  const queuedBytes = Math.max(0, Number(pendingLocalBytes) || 0);
+  const addBytes = Math.max(0, Number(incomingBytes) || 0);
+
+  const effectiveUsedBytes = cloudUsedBytes + queuedBytes;
+  const projectedUsedBytes = effectiveUsedBytes + addBytes;
+  const blockLimitBytes = Math.floor(safeLimitBytes * (safeBlockPct / 100));
+  const remainingBytes = Math.max(0, safeLimitBytes - effectiveUsedBytes);
+  const remainingBeforeBlockBytes = Math.max(0, blockLimitBytes - effectiveUsedBytes);
+  const usedPct = Math.min(100, Number(((effectiveUsedBytes / safeLimitBytes) * 100).toFixed(1)));
+  const projectedPct = Number(((projectedUsedBytes / safeLimitBytes) * 100).toFixed(1));
+
+  const isConfigured = Boolean(configured);
+  const isFull =
+    isConfigured &&
+    (Boolean(serverReportedFull) || effectiveUsedBytes >= blockLimitBytes || remainingBytes <= 0);
+  const wouldExceedOnIncoming =
+    isConfigured && addBytes > 0 && projectedUsedBytes > blockLimitBytes;
+  const uploadBlocked = isFull || wouldExceedOnIncoming;
+  const isNearFull = isConfigured && !isFull && usedPct >= safeWarnPct;
+
+  let status = 'ok';
+  if (!isConfigured) status = 'unconfigured';
+  else if (isFull) status = 'blocked';
+  else if (isNearFull || wouldExceedOnIncoming) status = 'warning';
+
+  let reason = '';
+  if (isFull) {
+    reason = serverReportedFull
+      ? 'Supabase rejected storage upload (bucket quota exceeded). Uploading more images has been stopped.'
+      : `Supabase storage reached ${usedPct}% (${formatMbShort(effectiveUsedBytes)} / ${formatMbShort(safeLimitBytes)}). Uploading more images is disabled until space is freed.`;
+  } else if (wouldExceedOnIncoming) {
+    reason = `Adding ${formatMbShort(addBytes)} would push Supabase storage to ${projectedPct}% (limit stop at ${safeBlockPct}%). Only ${formatMbShort(remainingBeforeBlockBytes)} left before upload stop.`;
+  } else if (isNearFull) {
+    reason = `Supabase storage is nearly full (${usedPct}% used — ${formatMbShort(remainingBeforeBlockBytes)} remaining before upload stop at ${safeBlockPct}%).`;
+  }
+
+  return {
+    configured: isConfigured,
+    status,
+    usedBytes: cloudUsedBytes,
+    pendingLocalBytes: queuedBytes,
+    effectiveUsedBytes,
+    incomingBytes: addBytes,
+    projectedUsedBytes,
+    limitBytes: safeLimitBytes,
+    blockLimitBytes,
+    remainingBytes,
+    remainingBeforeBlockBytes,
+    usedPct,
+    projectedPct,
+    warnPct: safeWarnPct,
+    blockPct: safeBlockPct,
+    isNearFull,
+    isFull,
+    wouldExceedOnIncoming,
+    uploadBlocked,
+    serverReportedFull: Boolean(serverReportedFull),
+    objectCount: Math.max(0, Number(objectCount) || 0),
+    source,
+    checkedAt,
+    error: error || null,
+    reason
+  };
+}
+
+export async function fetchSupabaseStorageUsage({
+  url,
+  anonKey,
+  limitMb = DEFAULT_SUPABASE_STORAGE_LIMIT_MB,
+  warnPct = DEFAULT_STORAGE_WARN_PCT,
+  blockPct = DEFAULT_STORAGE_BLOCK_PCT,
+  fallbackLocalImages = [],
+  pendingLocalBytes = 0,
+  maxListFolders = 50
+} = {}) {
+  const baseUrl = String(url || '').trim().replace(/\/+$/, '');
+  const key = String(anonKey || '').trim();
+  const limitBytes = Math.max(1024, (Number(limitMb) > 0 ? Number(limitMb) : DEFAULT_SUPABASE_STORAGE_LIMIT_MB) * 1024 * 1024);
+  const checkedAt = new Date().toISOString();
+
+  if (!baseUrl || !key) {
+    return evaluateSupabaseStorageQuota({
+      configured: false,
+      limitBytes,
+      warnPct,
+      blockPct,
+      pendingLocalBytes,
+      source: 'unconfigured',
+      checkedAt
+    });
+  }
+
+  let lastError = null;
+
+  // Tier 1: Optional fast RPC (aces_storage_usage in supabase/schema.sql)
+  try {
+    const rpcRes = await fetch(`${baseUrl}/rest/v1/rpc/aces_storage_usage`, {
+      method: 'POST',
+      headers: buildHeaders(key),
+      body: '{}'
+    });
+    if (rpcRes.ok) {
+      const rpcJson = await rpcRes.json().catch(() => null);
+      const row = Array.isArray(rpcJson) ? rpcJson[0] : rpcJson;
+      if (row && (row.total_bytes !== undefined || row.totalBytes !== undefined)) {
+        return evaluateSupabaseStorageQuota({
+          usedBytes: Number(row.total_bytes ?? row.totalBytes) || 0,
+          limitBytes,
+          pendingLocalBytes,
+          warnPct,
+          blockPct,
+          configured: true,
+          objectCount: Number(row.object_count ?? row.objectCount) || 0,
+          source: 'rpc',
+          checkedAt
+        });
+      }
+    }
+  } catch (err) {
+    lastError = err?.message || 'RPC check failed';
+  }
+
+  // Tier 2: Breadth-first Storage list scan across ACES buckets
+  try {
+    let totalBytes = 0;
+    let objectCount = 0;
+    let folderCalls = 0;
+    let truncated = false;
+    let listFailed = false;
+
+    for (const bucket of ['aces-originals', 'aces-consents']) {
+      if (truncated || listFailed) break;
+      const queue = [''];
+      while (queue.length > 0) {
+        if (folderCalls >= maxListFolders) {
+          truncated = true;
+          break;
+        }
+        const prefix = queue.shift();
+        let offset = 0;
+        while (true) {
+          if (folderCalls >= maxListFolders) {
+            truncated = true;
+            break;
+          }
+          folderCalls++;
+          const listRes = await fetch(`${baseUrl}/storage/v1/object/list/${bucket}`, {
+            method: 'POST',
+            headers: buildHeaders(key),
+            body: JSON.stringify({
+              prefix,
+              limit: 1000,
+              offset,
+              sortBy: { column: 'name', order: 'asc' }
+            })
+          });
+          if (!listRes.ok) {
+            listFailed = true;
+            lastError = `Storage list HTTP ${listRes.status}`;
+            break;
+          }
+          const items = await listRes.json().catch(() => null);
+          if (!Array.isArray(items)) {
+            listFailed = true;
+            break;
+          }
+          for (const item of items) {
+            if (!item || !item.name || item.name === '.emptyFolderPlaceholder') continue;
+            if (item.id === null || item.id === undefined) {
+              const subPrefix = prefix ? `${prefix}/${item.name}` : item.name;
+              queue.push(subPrefix);
+            } else {
+              totalBytes += Math.max(0, Number(item.metadata?.size) || 0);
+              objectCount++;
+            }
+          }
+          if (items.length < 1000) break;
+          offset += items.length;
+        }
+        if (listFailed || truncated) break;
+      }
+    }
+
+    if (!listFailed && !truncated) {
+      return evaluateSupabaseStorageQuota({
+        usedBytes: totalBytes,
+        limitBytes,
+        pendingLocalBytes,
+        warnPct,
+        blockPct,
+        configured: true,
+        objectCount,
+        source: 'storage-list',
+        checkedAt
+      });
+    }
+  } catch (err) {
+    lastError = err?.message || 'Storage list failed';
+  }
+
+  // Tier 3: Remote PostgREST aces_images estimate -> local fallback estimate
+  let estimatedBytes = 0;
+  let estimatedCount = 0;
+  let gotRemoteRows = false;
+  try {
+    const qRes = await fetch(
+      `${baseUrl}/rest/v1/aces_images?select=id,byte_length:payload->>byteLength,storage_path:payload->>storagePath,thumb_path:payload->>thumbStoragePath`,
+      { method: 'GET', headers: buildHeaders(key) }
+    );
+    if (qRes.ok) {
+      const rows = await qRes.json().catch(() => []);
+      if (Array.isArray(rows)) {
+        gotRemoteRows = true;
+        for (const r of rows) {
+          if (r?.storage_path) {
+            estimatedBytes += Math.max(0, Number(r.byte_length) || 0);
+            estimatedCount++;
+          }
+          if (r?.thumb_path) {
+            estimatedBytes += 45 * 1024;
+          }
+        }
+      }
+    } else {
+      lastError = `Image table query HTTP ${qRes.status}`;
+    }
+  } catch (err) {
+    lastError = err?.message || 'Remote estimate unavailable';
+  }
+
+  if (!gotRemoteRows && Array.isArray(fallbackLocalImages)) {
+    for (const im of fallbackLocalImages) {
+      if (im && !im.superseded && !im.isTestFixture && im.storagePath) {
+        estimatedBytes += Math.max(0, Number(im.byteLength) || 0);
+        estimatedCount++;
+        if (im.thumbStoragePath) estimatedBytes += 45 * 1024;
+      }
+    }
+  }
+
+  return evaluateSupabaseStorageQuota({
+    usedBytes: estimatedBytes,
+    limitBytes,
+    pendingLocalBytes,
+    warnPct,
+    blockPct,
+    configured: true,
+    objectCount: estimatedCount,
+    source: 'metadata-estimate',
+    checkedAt,
+    error: gotRemoteRows ? null : lastError
+  });
 }
 
 function buildHeaders(anonKey, extra = {}) {
@@ -166,6 +480,7 @@ export async function pushWorkspaceToSupabase({
   onlySetIds = null,
   strictStorage = false,
   includeWorkspaceMeta = true,
+  storageStatus = null,
   onProgress = null
 }) {
   const baseUrl = String(url || '').trim().replace(/\/+$/, '');
@@ -208,6 +523,20 @@ export async function pushWorkspaceToSupabase({
   const consentCandidates = (uploadConsents || uploadOriginals)
     ? targetConsents.filter((c) => Boolean(c?.pngBuffer && c.pngBuffer.byteLength))
     : [];
+
+  if (
+    uploadOriginals &&
+    (origCandidates.length > 0 || consentCandidates.length > 0) &&
+    storageStatus?.uploadBlocked
+  ) {
+    const blockedErr = new Error(
+      storageStatus.reason || 'Supabase storage is full — uploading more images has been stopped.'
+    );
+    blockedErr.code = 'SUPABASE_STORAGE_FULL';
+    blockedErr.storageFull = true;
+    throw blockedErr;
+  }
+
   const totalSteps = origCandidates.length + thumbCandidates.length + consentCandidates.length + 1;
   let completedSteps = 0;
 
@@ -217,8 +546,9 @@ export async function pushWorkspaceToSupabase({
   const thumbPathsByImageId = {};
   const consentPathsById = {};
   const storageErrors = [];
+  let storageFull = false;
 
-  if (origCandidates.length > 0) {
+  if (origCandidates.length > 0 && !storageFull) {
     let idx = 0;
     for (const img of origCandidates) {
       idx++;
@@ -248,7 +578,20 @@ export async function pushWorkspaceToSupabase({
         storageUploaded++;
         storagePathsByImageId[img.id] = objectPath;
       } else {
-        storageErrors.push({ type: 'original', id: img.id, status: upRes.status, path: objectPath });
+        const errText = typeof upRes.text === 'function' ? await upRes.text().catch(() => '') : '';
+        const quotaHit = isSupabaseStorageQuotaError(upRes.status, errText);
+        storageErrors.push({
+          type: 'original',
+          id: img.id,
+          status: upRes.status,
+          path: objectPath,
+          quotaExceeded: quotaHit,
+          message: errText.slice(0, 180)
+        });
+        if (quotaHit) {
+          storageFull = true;
+          break;
+        }
       }
       completedSteps++;
       emitProgress({
@@ -262,7 +605,7 @@ export async function pushWorkspaceToSupabase({
     }
   }
 
-  if (thumbCandidates.length > 0) {
+  if (thumbCandidates.length > 0 && !storageFull) {
     let idx = 0;
     for (const img of thumbCandidates) {
       idx++;
@@ -292,6 +635,20 @@ export async function pushWorkspaceToSupabase({
         });
         if (tRes.ok) {
           thumbPathsByImageId[img.id] = tPath;
+        } else {
+          const errText = typeof tRes.text === 'function' ? await tRes.text().catch(() => '') : '';
+          if (isSupabaseStorageQuotaError(tRes.status, errText)) {
+            storageFull = true;
+            storageErrors.push({
+              type: 'thumbnail',
+              id: img.id,
+              status: tRes.status,
+              path: tPath,
+              quotaExceeded: true,
+              message: errText.slice(0, 180)
+            });
+            break;
+          }
         }
       } catch {
         // Non-fatal: full original upload still enables thumbnail generation
@@ -308,7 +665,7 @@ export async function pushWorkspaceToSupabase({
     }
   }
 
-  if (consentCandidates.length > 0) {
+  if (consentCandidates.length > 0 && !storageFull) {
     let idx = 0;
     for (const c of consentCandidates) {
       idx++;
@@ -340,7 +697,20 @@ export async function pushWorkspaceToSupabase({
         consentStorageUploaded++;
         consentPathsById[c.id] = cPath;
       } else {
-        storageErrors.push({ type: 'consent', id: c.id, status: upRes.status, path: cPath });
+        const errText = typeof upRes.text === 'function' ? await upRes.text().catch(() => '') : '';
+        const quotaHit = isSupabaseStorageQuotaError(upRes.status, errText);
+        storageErrors.push({
+          type: 'consent',
+          id: c.id,
+          status: upRes.status,
+          path: cPath,
+          quotaExceeded: quotaHit,
+          message: errText.slice(0, 180)
+        });
+        if (quotaHit) {
+          storageFull = true;
+          break;
+        }
       }
       completedSteps++;
       emitProgress({
@@ -352,6 +722,17 @@ export async function pushWorkspaceToSupabase({
         label
       });
     }
+  }
+
+  if (storageFull) {
+    const quotaErrInfo = storageErrors.find((e) => e.quotaExceeded) || storageErrors[0] || {};
+    const quotaErr = new Error(
+      `Supabase storage is full — uploading more images has been stopped (HTTP ${quotaErrInfo.status || 507}).`
+    );
+    quotaErr.code = 'SUPABASE_STORAGE_FULL';
+    quotaErr.storageFull = true;
+    quotaErr.httpStatus = quotaErrInfo.status || 507;
+    throw quotaErr;
   }
 
   if (strictStorage && storageErrors.length > 0) {

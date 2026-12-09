@@ -6,7 +6,7 @@ import {
 } from './constants.js';
 import { allocateFromDeviceRange } from './coordinator.js';
 import { generateUid } from './crypto-utils.js';
-import { allocateNextSetId, isValidClientSubject, parseSetIdNumber } from './naming.js';
+import { allocateNextSetId, formatSetId, isValidClientSubject, parseSetIdNumber } from './naming.js';
 
 const DB_NAME = 'blur_photo_organizer_v1';
 const DB_VERSION = 2;
@@ -523,6 +523,89 @@ export async function deleteSet(setId) {
   }
 
   await txDone(tx);
+}
+
+export async function discardEmptySessionSets(setIds = []) {
+  const uniqueIds = Array.from(new Set((setIds || []).filter(Boolean)));
+  if (uniqueIds.length === 0) return { discardedIds: [] };
+
+  const db = await initDb();
+  const tx = db.transaction(
+    ['meta', 'sets', 'images', 'rawFiles', 'heicOriginals', 'thumbnails', 'consents'],
+    'readwrite'
+  );
+
+  const metaStore = tx.objectStore('meta');
+  const [nextRec, usedRec, retiredRec] = await Promise.all([
+    reqToPromise(metaStore.get('nextSetNumber')),
+    reqToPromise(metaStore.get('usedSetIds')),
+    reqToPromise(metaStore.get('retiredSetIds'))
+  ]);
+
+  const usedSet = new Set(Array.isArray(usedRec?.value) ? usedRec.value : []);
+  const retiredSet = new Set(Array.isArray(retiredRec?.value) ? retiredRec.value : []);
+  const imgIdx = tx.objectStore('images').index('by_setId');
+  const conIdx = tx.objectStore('consents').index('by_setId');
+  const setsStore = tx.objectStore('sets');
+
+  const discardedIds = [];
+  const releasedSetIds = new Set();
+
+  for (const setId of uniqueIds) {
+    const [set, images, consents] = await Promise.all([
+      reqToPromise(setsStore.get(setId)),
+      reqToPromise(imgIdx.getAll(setId)),
+      reqToPromise(conIdx.getAll(setId))
+    ]);
+
+    const activeImgs = (images || []).filter((i) => !i.superseded && !i.supersededAt);
+    if (activeImgs.length > 0) {
+      continue;
+    }
+
+    if (set) {
+      setsStore.delete(setId);
+    }
+    for (const img of (images || [])) {
+      tx.objectStore('images').delete(img.id);
+      tx.objectStore('rawFiles').delete(img.id);
+      tx.objectStore('heicOriginals').delete(img.id);
+      tx.objectStore('thumbnails').delete(img.id);
+    }
+    for (const con of (consents || [])) {
+      tx.objectStore('consents').delete(con.id);
+    }
+
+    discardedIds.push(setId);
+
+    if (
+      !String(setId).startsWith('Draft_') &&
+      !set?.submittedForQaAt &&
+      !set?.remoteSyncedAt &&
+      !retiredSet.has(setId)
+    ) {
+      usedSet.delete(setId);
+      if (parseSetIdNumber(setId) !== null) {
+        releasedSetIds.add(setId);
+      }
+    }
+  }
+
+  let nextNum = Number(nextRec?.value) || 1;
+  while (
+    nextNum > 1 &&
+    releasedSetIds.has(formatSetId(nextNum - 1)) &&
+    !usedSet.has(formatSetId(nextNum - 1)) &&
+    !retiredSet.has(formatSetId(nextNum - 1))
+  ) {
+    nextNum--;
+  }
+
+  metaStore.put({ key: 'usedSetIds', value: Array.from(usedSet) });
+  metaStore.put({ key: 'nextSetNumber', value: nextNum });
+
+  await txDone(tx);
+  return { discardedIds };
 }
 
 export async function getAllImages() {

@@ -496,3 +496,186 @@ export function buildImportTagDefaults({ slotType = 'auto', existingHasSharp = f
     pinAsPrimaryRef: false
   };
 }
+
+export function computeAdminSetQaSummary(set, images = [], consents = []) {
+  const safeSet = set || {};
+  const workflow = computeCollectorWorkflowState(safeSet, images, consents);
+  const activeItems = (workflow.validation?.computedNames || []).filter(
+    (it) => !it.superseded && !it.testFixture
+  );
+
+  const isApprovedImg = (im) => Boolean(
+    im &&
+    !isImageRejectedOrHeld(im) &&
+    (im.qaStatus === 'Internally Approved' || im.qcStatus === 'Pass')
+  );
+
+  const totalPhotos = activeItems.length;
+  const approvedItems = activeItems.filter((it) => isApprovedImg(it.image));
+  const reshootItems = activeItems.filter((it) => isImageRejectedOrHeld(it.image));
+  const pendingItems = activeItems.filter((it) => !isApprovedImg(it.image) && !isImageRejectedOrHeld(it.image));
+
+  const approvedCount = approvedItems.length;
+  const reshootCount = reshootItems.length;
+  const pendingCount = pendingItems.length;
+
+  const flaggedItems = workflow.flaggedItems || [];
+  const unresolvedFlaggedItems = flaggedItems.filter(
+    (f) => f.item?.image?.qaStatus !== 'Internally Approved' && !isImageRejectedOrHeld(f.item?.image)
+  );
+  const unresolvedFlaggedCount = unresolvedFlaggedItems.length;
+  const blockingFlagCount = (workflow.blockingFlags || []).length;
+
+  const unresolvedFlagIds = new Set(
+    unresolvedFlaggedItems.map((f) => f.item?.imageId || f.item?.image?.id).filter(Boolean)
+  );
+  const cleanPendingCount = pendingItems.filter((it) => !unresolvedFlagIds.has(it.imageId)).length;
+
+  const exportableCount = activeItems.filter(
+    (it) => it.deliveryJpeg && !isImageRejectedOrHeld(it.image) && it.subjectResolved
+  ).length;
+
+  const allFlagsHandled = unresolvedFlaggedCount === 0;
+  const readyForSetApproval =
+    totalPhotos > 0 &&
+    pendingCount > 0 &&
+    blockingFlagCount === 0 &&
+    unresolvedFlaggedCount === 0;
+  const setApproved =
+    totalPhotos > 0 &&
+    approvedCount > 0 &&
+    pendingCount === 0 &&
+    blockingFlagCount === 0 &&
+    reshootCount === 0;
+
+  let stage = 'empty';
+  let stageLabel = 'Awaiting Photos';
+  if (totalPhotos === 0) {
+    stage = 'empty';
+    stageLabel = 'Awaiting Photos';
+  } else if (unresolvedFlaggedCount > 0) {
+    stage = 'flags';
+    stageLabel = 'Needs Flag Review';
+  } else if (reshootCount > 0) {
+    stage = 'reshoot';
+    stageLabel = 'Reshoot Requested';
+  } else if (setApproved) {
+    stage = 'approved';
+    stageLabel = 'Approved & Ready to Export';
+  } else if (readyForSetApproval) {
+    stage = 'ready-approve';
+    stageLabel = 'Ready to Approve Set';
+  } else {
+    stage = 'flags';
+    stageLabel = 'Needs Flag Review';
+  }
+
+  return {
+    totalPhotos,
+    approvedCount,
+    reshootCount,
+    pendingCount,
+    cleanPendingCount,
+    exportableCount,
+    flaggedItems,
+    unresolvedFlaggedItems,
+    unresolvedFlaggedCount,
+    blockingFlagCount,
+    allFlagsHandled,
+    readyForSetApproval,
+    setApproved,
+    stage,
+    stageLabel,
+    workflow
+  };
+}
+
+export function inspectSessionForClose(activeSession, sets = [], images = []) {
+  const sessionSetIds = new Set(Array.isArray(activeSession?.setIds) ? activeSession.setIds : []);
+  const sessionSets = (sets || []).filter((s) => s && sessionSetIds.has(s.setId));
+  const sessionImages = (images || []).filter(
+    (i) => i && sessionSetIds.has(i.setId) && !isImageSuperseded(i)
+  );
+  const emptySets = sessionSets.filter(
+    (s) => !(images || []).some((i) => i && i.setId === s.setId && !isImageSuperseded(i))
+  );
+  const emptySetIds = emptySets.map((s) => s.setId);
+
+  return {
+    sessionSets,
+    sessionImages,
+    emptySets,
+    emptySetIds,
+    hasUploadedImages: sessionImages.length > 0,
+    canDiscardWithoutSaving: sessionImages.length === 0,
+    hasEmptySetsToTrim: emptySetIds.length > 0
+  };
+}
+
+export function planBatchSetApproval(
+  sets = [],
+  images = [],
+  { includeFlagged = true, includeReshoot = false } = {}
+) {
+  const seenSetIds = new Set();
+  const seenImageIds = new Set();
+  const targetSetIdSet = new Set();
+  const targetImageIds = [];
+  let skippedAlreadyApprovedCount = 0;
+  let skippedReshootCount = 0;
+  let skippedFlaggedCount = 0;
+
+  for (const set of sets || []) {
+    if (!set?.setId || seenSetIds.has(set.setId)) continue;
+    seenSetIds.add(set.setId);
+
+    const setImages = (images || []).filter(
+      (im) => im && im.setId === set.setId && !isImageSuperseded(im) && !im.isTestFixture && !im.testFixture
+    );
+    if (setImages.length === 0) continue;
+
+    const qa = computeAdminSetQaSummary(set, setImages, []);
+    const unresolvedFlagIds = new Set(
+      (qa.unresolvedFlaggedItems || [])
+        .map((f) => f.item?.imageId || f.item?.image?.id)
+        .filter(Boolean)
+    );
+
+    for (const im of setImages) {
+      if (!im.id || seenImageIds.has(im.id)) continue;
+      seenImageIds.add(im.id);
+
+      const isReshoot = isImageRejectedOrHeld(im);
+      const isApproved =
+        !isReshoot && (im.qaStatus === 'Internally Approved' || im.qcStatus === 'Pass');
+
+      if (isApproved) {
+        skippedAlreadyApprovedCount += 1;
+        continue;
+      }
+      if (isReshoot && !includeReshoot) {
+        skippedReshootCount += 1;
+        continue;
+      }
+
+      const isFlagged = unresolvedFlagIds.has(im.id);
+      if (isFlagged && !includeFlagged) {
+        skippedFlaggedCount += 1;
+        continue;
+      }
+
+      targetImageIds.push(im.id);
+      targetSetIdSet.add(set.setId);
+    }
+  }
+
+  return {
+    targetSetIds: Array.from(targetSetIdSet),
+    targetImageIds,
+    totalToApprove: targetImageIds.length,
+    skippedAlreadyApprovedCount,
+    skippedReshootCount,
+    skippedFlaggedCount
+  };
+}
+

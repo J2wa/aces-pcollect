@@ -141,3 +141,22 @@ drop policy if exists "aces_storage_all" on storage.objects;
 create policy "aces_storage_all" on storage.objects for all
   using (bucket_id in ('aces-originals', 'aces-consents'))
   with check (bucket_id in ('aces-originals', 'aces-consents'));
+
+-- Optional fast RPC to check used storage bytes across ACES buckets
+create or replace function public.aces_storage_usage()
+returns table (
+  total_bytes bigint,
+  object_count bigint
+)
+language sql
+security definer
+set search_path = public, storage
+as $$
+  select
+    coalesce(sum(coalesce((metadata->>'size')::bigint, 0)), 0)::bigint as total_bytes,
+    count(*)::bigint as object_count
+  from storage.objects
+  where bucket_id in ('aces-originals', 'aces-consents');
+$$;
+
+grant execute on function public.aces_storage_usage() to anon, authenticated;
